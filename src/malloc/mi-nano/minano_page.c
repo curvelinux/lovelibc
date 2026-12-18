@@ -73,7 +73,6 @@ hidden __attribute__((__noinline__)) uint32_t __minano_page_collect_xthread(mi_p
 	uintptr_t dstart = page->data_start;
 	size_t stride = page->stride;
 	uint64_t lkey = page->xor_key;
-	uint64_t secret = __minano_secret;
 	mi_bmap_t *obmap = page->owner_bmap;
 	mi_bmap_t *xbmap = page->xfree_bmap;
 	void *new_head = page->free;
@@ -104,7 +103,7 @@ hidden __attribute__((__noinline__)) uint32_t __minano_page_collect_xthread(mi_p
 				uint32_t idx = base_idx + bit_i;
 				uintptr_t cur = dstart + (size_t)idx * stride;
 				*(uint64_t *)cur = mi_enc_slot((uintptr_t)new_head, idx, (const void *)cur, lkey);
-				*mi_slot_tag_ptr((void *)cur) = mi_free_tag(cur, secret);
+				mi_store_free_tag_relaxed((void *)cur, __minano_secret);
 				new_head = (void *)cur;
 				cnt++;
 			}
@@ -254,9 +253,7 @@ hidden void __minano_xfree_publish_slot(mi_page_t *page, void *p, uint32_t word_
 
 	if (MI_UNLIKELY(!(__atomic_load_n(&page->owner_bmap[word_idx], __ATOMIC_ACQUIRE) & bit)))
 		a_crash();
-	if (MI_UNLIKELY(__atomic_load_n(mi_slot_tag_cptr(p), __ATOMIC_ACQUIRE) ==
-	                mi_free_tag((uintptr_t)p, __minano_secret)))
-		a_crash();
+	mi_forbid_free_tag(p, __minano_secret);
 
 	int pb = __atomic_load_n(&__minano_perturb, __ATOMIC_RELAXED);
 	if (MI_UNLIKELY(pb != 0)) {
@@ -395,7 +392,7 @@ hidden void __minano_return_slot_to_page(mi_heap_t *h, mi_segment_t *seg, mi_pag
 	int was_empty_free = (page->free == 0);
 	*(uint64_t *)p = mi_enc_slot((uintptr_t)page->free, idx, p, page->xor_key);
 	if (!already_tagged)
-		*mi_slot_tag_ptr(p) = mi_free_tag((uintptr_t)p, h->secret_copy);
+		mi_store_free_tag_relaxed(p, h->secret_copy);
 	page->free = p;
 
 	uint32_t rem_used = __atomic_load_n(&page->used, __ATOMIC_RELAXED) - 1U;
@@ -579,13 +576,13 @@ hidden __attribute__((__noinline__)) void *__minano_alloc_large_span(
 	mi_slice_unlock(h);
 
 	void *ret = (void *)dstart;
+	if (!fresh_zero)
+		*mi_slot_tag_ptr(ret) = 0;
 	if (zero_req) {
 		if (!fresh_zero)
 			clear_dirty_span((unsigned char *)ret, span_bytes, old_dirty, (unsigned)s, k);
 		return ret;
 	}
-	if (!fresh_zero)
-		*mi_slot_tag_ptr(ret) = 0;
 	if (MI_UNLIKELY(__atomic_load_n(&__minano_perturb, __ATOMIC_RELAXED) != 0))
 		return __minano_malloc_perturb_tail(ret, req_n);
 	return ret;

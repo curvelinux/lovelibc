@@ -436,6 +436,133 @@ static inline uintptr_t mi_free_tag(uintptr_t ptr, uint64_t secret)
 }
 
 /*
+ * Overwrites the register holding `v` in-place so secret-derived canary tags
+ * never remain resident in caller-saved registers when allocator functions
+ * return. Compilers (e.g. LLVM/rustc) legitimately assign `undef` struct
+ * padding or inactive enum variant words to arbitrary dead scratch registers
+ * immediately after `malloc`/`calloc`/`realloc`/`free`; storing a leaked tag
+ * back into `p + 8` both leaks `__minano_secret` and triggers a false-positive
+ * double-free trap when `p` is later freed or reallocated.
+ */
+static inline void mi_scrub_reg(uintptr_t v)
+{
+#if defined(__x86_64__)
+	__asm__ __volatile__("xorq %0, %0" : "+r"(v) :: "cc");
+#elif defined(__i386__)
+	__asm__ __volatile__("xorl %0, %0" : "+r"(v) :: "cc");
+#elif defined(__aarch64__)
+	__asm__ __volatile__("mov %0, xzr" : "+r"(v));
+#elif defined(__riscv)
+	__asm__ __volatile__("li %0, 0" : "+r"(v));
+#else
+	__asm__ __volatile__("" : "+r"(v));
+	v ^= v;
+	__asm__ __volatile__("" : "+r"(v));
+#endif
+}
+
+/*
+ * Returns non-zero iff `*mi_slot_tag_cptr(p) == mi_free_tag((uintptr_t)p, secret)`,
+ * without leaving either the expected or observed tag resident in any register.
+ */
+static inline int mi_slot_tag_eq(const void *p, uint64_t secret)
+{
+	uintptr_t tag = mi_free_tag((uintptr_t)p, secret);
+#if defined(__x86_64__)
+	__asm__ __volatile__("xorq %1, %0" : "+r"(tag) : "m"(*mi_slot_tag_cptr(p)) : "cc");
+	int eq = (tag == 0);
+	mi_scrub_reg(tag);
+	return eq;
+#elif defined(__i386__)
+	__asm__ __volatile__("xorl %1, %0" : "+r"(tag) : "m"(*mi_slot_tag_cptr(p)) : "cc");
+	int eq = (tag == 0);
+	mi_scrub_reg(tag);
+	return eq;
+#else
+	uintptr_t actual = *mi_slot_tag_cptr(p);
+	int eq = ((tag ^ actual) == 0);
+	mi_scrub_reg(tag);
+	mi_scrub_reg(actual);
+	return eq;
+#endif
+}
+
+/*
+ * Traps unless `*mi_slot_tag_cptr(p) == mi_free_tag((uintptr_t)p, secret)`:
+ * on the matching fast path `tag ^ actual == 0`, zeroing the register holding
+ * `tag` in-place with zero extra instructions and without loading `actual`
+ * into a separate register.
+ */
+static inline void mi_expect_free_tag(const void *p, uint64_t secret)
+{
+	uintptr_t tag = mi_free_tag((uintptr_t)p, secret);
+#if defined(__x86_64__)
+	__asm__ __volatile__("xorq %1, %0" : "+r"(tag) : "m"(*mi_slot_tag_cptr(p)) : "cc");
+#elif defined(__i386__)
+	__asm__ __volatile__("xorl %1, %0" : "+r"(tag) : "m"(*mi_slot_tag_cptr(p)) : "cc");
+#else
+	uintptr_t actual = *mi_slot_tag_cptr(p);
+	uintptr_t diff = tag ^ actual;
+	mi_scrub_reg(tag);
+	mi_scrub_reg(actual);
+	tag = diff;
+#endif
+	if (MI_UNLIKELY(tag != 0))
+		a_crash();
+}
+
+/* Verifies the free-slot canary tag and clears it before returning `p` to caller */
+static inline void mi_consume_free_tag(void *p, uint64_t secret)
+{
+	mi_expect_free_tag(p, secret);
+	*mi_slot_tag_ptr(p) = 0;
+}
+
+/*
+ * Traps if `*mi_slot_tag_cptr(p) == mi_free_tag((uintptr_t)p, secret)` (with
+ * acquire ordering) and scrubs the tag register immediately afterward so
+ * `free`, `realloc`, and `malloc_usable_size` never leak it to callers.
+ */
+static inline void mi_forbid_free_tag(const void *p, uint64_t secret)
+{
+	uintptr_t tag = mi_free_tag((uintptr_t)p, secret);
+#if defined(__x86_64__)
+	__asm__ __volatile__("xorq %1, %0" : "+r"(tag) : "m"(*mi_slot_tag_cptr(p)) : "cc", "memory");
+	if (MI_UNLIKELY(tag == 0))
+		a_crash();
+	mi_scrub_reg(tag);
+#elif defined(__i386__)
+	__asm__ __volatile__("xorl %1, %0" : "+r"(tag) : "m"(*mi_slot_tag_cptr(p)) : "cc", "memory");
+	if (MI_UNLIKELY(tag == 0))
+		a_crash();
+	mi_scrub_reg(tag);
+#else
+	uintptr_t actual = __atomic_load_n(mi_slot_tag_cptr(p), __ATOMIC_ACQUIRE);
+	int eq = ((tag ^ actual) == 0);
+	mi_scrub_reg(tag);
+	mi_scrub_reg(actual);
+	if (MI_UNLIKELY(eq))
+		a_crash();
+#endif
+}
+
+/* Stores `mi_free_tag(p, secret)` into `*mi_slot_tag_ptr(p)` and scrubs the register */
+static inline void mi_store_free_tag_relaxed(void *p, uint64_t secret)
+{
+	uintptr_t tag = mi_free_tag((uintptr_t)p, secret);
+#if defined(__x86_64__)
+	__asm__ __volatile__("movq %0, %1; xorq %0, %0"
+		: "+r"(tag), "=m"(*mi_slot_tag_ptr(p)) :: "cc");
+#elif defined(__i386__)
+	__asm__ __volatile__("movl %0, %1; xorl %0, %0"
+		: "+r"(tag), "=m"(*mi_slot_tag_ptr(p)) :: "cc");
+#else
+	*mi_slot_tag_ptr(p) = tag;
+	mi_scrub_reg(tag);
+#endif
+}
+
+/*
  * Packs both the 16-bit slot index and the 17-bit segment-relative 16B offset
  * of `next` into a single 64-bit word, leaving the upper 31 bits zero before
  * rotation/XOR so any UAF overwrite fails bounds validation with probability ~1.

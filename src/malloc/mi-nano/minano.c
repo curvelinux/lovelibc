@@ -132,8 +132,7 @@ static inline void pop_one_page_free_unchecked_tag(mi_page_t *page, void *p)
 
 static inline void pop_one_page_free(mi_page_t *page, void *p, uint64_t secret)
 {
-	if (MI_UNLIKELY(*mi_slot_tag_cptr(p) != mi_free_tag((uintptr_t)p, secret)))
-		a_crash();
+	mi_expect_free_tag(p, secret);
 	pop_one_page_free_unchecked_tag(page, p);
 }
 
@@ -145,9 +144,8 @@ static inline void pop_one_page_free(mi_page_t *page, void *p, uint64_t secret)
 static __attribute__((__noinline__)) void *refill_mag_from_page_free(
 	mi_heap_t *h, int bin, mi_page_t *page)
 {
-	uint64_t secret = h->secret_copy;
 	void *first = page->free;
-	pop_one_page_free(page, first, secret);
+	pop_one_page_free(page, first, h->secret_copy);
 	*mi_slot_tag_ptr(first) = 0;
 
 	uint32_t cap = h->mag_hdr[bin].cap;
@@ -208,13 +206,13 @@ static void *alloc_from_ready_page(mi_heap_t *h, int bin, mi_page_t *p,
 	__atomic_store_n(&p->used,
 		__atomic_load_n(&p->used, __ATOMIC_RELAXED) + 1U, __ATOMIC_RELAXED);
 	p->owner_bmap[idx >> MI_BMAP_SHIFT] |= (MI_BMAP_ONE << (idx & MI_BMAP_MASK));
+	if (!p->is_zero)
+		*mi_slot_tag_ptr(ret) = 0;
 	if (zero_req) {
 		if (!p->is_zero)
 			zero_bin_slot(ret, stride);
 		return ret;
 	}
-	if (!p->is_zero)
-		*mi_slot_tag_ptr(ret) = 0;
 	if (MI_UNLIKELY(__atomic_load_n(&__minano_perturb, __ATOMIC_RELAXED) != 0))
 		return __minano_malloc_perturb_tail(ret, req_n);
 	return ret;
@@ -246,13 +244,11 @@ static __attribute__((__noinline__)) void *malloc_bin_slow(
 			__atomic_store_n(&h->mag_hdr[bin].top, (uint16_t)top, __ATOMIC_RELAXED);
 			uintptr_t pa = h->mag_slots[bin][top] ^ h->mag_key;
 			void *p = (void *)pa;
-			if (MI_UNLIKELY(*mi_slot_tag_cptr(p) != mi_free_tag(pa, h->secret_copy)))
-				a_crash();
+			mi_consume_free_tag(p, h->secret_copy);
 			if (zero_req) {
 				zero_bin_slot(p, __minano_bin_strides[bin]);
 				return p;
 			}
-			*mi_slot_tag_ptr(p) = 0;
 			if (MI_UNLIKELY(__atomic_load_n(&__minano_perturb, __ATOMIC_RELAXED) != 0))
 				return __minano_malloc_perturb_tail(p, req_n);
 			return p;
@@ -344,9 +340,7 @@ void *__libc_malloc_impl(size_t n)
 			__atomic_store_n(&h->mag_hdr[bin].top, (uint16_t)top, __ATOMIC_RELAXED);
 			uintptr_t pa = h->mag_slots[bin][top] ^ h->mag_key;
 			void *p = (void *)pa;
-			if (MI_UNLIKELY(*mi_slot_tag_cptr(p) != mi_free_tag(pa, h->secret_copy)))
-				a_crash();
-			*mi_slot_tag_ptr(p) = 0;
+			mi_consume_free_tag(p, h->secret_copy);
 			return p;
 		}
 		return malloc_bin_slow(h, bin, n, 0);
@@ -379,8 +373,7 @@ hidden void *__libc_calloc_impl(size_t n)
 			__atomic_store_n(&h->mag_hdr[bin].top, (uint16_t)top, __ATOMIC_RELAXED);
 			uintptr_t pa = h->mag_slots[bin][top] ^ h->mag_key;
 			void *p = (void *)pa;
-			if (MI_UNLIKELY(*mi_slot_tag_cptr(p) != mi_free_tag(pa, h->secret_copy)))
-				a_crash();
+			mi_consume_free_tag(p, h->secret_copy);
 			if (bin < 4) {
 				uint64_t *w = (uint64_t *)p;
 				w[0] = 0; w[1] = 0;
@@ -409,17 +402,23 @@ hidden void *__libc_calloc_impl(size_t n)
  * Conversely, any remote free entering after our SEQ_CST store observes the
  * canary tag in xfree_publish_slot and traps there.
  */
-static inline void store_slot_tag_ordered(void *p, uintptr_t tag)
+static inline void store_slot_tag_ordered(void *p, uint64_t secret)
 {
 	if (MI_LIKELY(!libc.threaded)) {
-		*mi_slot_tag_ptr(p) = tag;
+		mi_store_free_tag_relaxed(p, secret);
 		return;
 	}
-#if defined(__x86_64__) || defined(__i386__)
-	__atomic_exchange_n(mi_slot_tag_ptr(p), tag, __ATOMIC_SEQ_CST);
+	uintptr_t tag = mi_free_tag((uintptr_t)p, secret);
+#if defined(__x86_64__)
+	__asm__ __volatile__("xchgq %0, %1; xorq %0, %0"
+		: "+r"(tag), "+m"(*mi_slot_tag_ptr(p)) :: "cc", "memory");
+#elif defined(__i386__)
+	__asm__ __volatile__("xchgl %0, %1; xorl %0, %0"
+		: "+r"(tag), "+m"(*mi_slot_tag_ptr(p)) :: "cc", "memory");
 #else
 	__atomic_store_n(mi_slot_tag_ptr(p), tag, __ATOMIC_RELEASE);
 	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	mi_scrub_reg(tag);
 #endif
 }
 
@@ -429,7 +428,6 @@ hidden __attribute__((__noinline__)) void __minano_flush_mag_entries(
 	uintptr_t *slots = h->mag_slots[bin];
 	uint32_t top = h->mag_hdr[bin].top;
 	uintptr_t mkey = h->mag_key;
-	uint64_t secret = h->secret_copy;
 
 	while (top > keep) {
 		--top;
@@ -438,8 +436,7 @@ hidden __attribute__((__noinline__)) void __minano_flush_mag_entries(
 		__atomic_signal_fence(__ATOMIC_RELEASE);
 		uintptr_t pa = slots[top] ^ mkey;
 		void *p = (void *)pa;
-		if (MI_UNLIKELY(*mi_slot_tag_cptr(p) != mi_free_tag(pa, secret)))
-			a_crash();
+		mi_expect_free_tag(p, h->secret_copy);
 
 		mi_segment_t *seg = (mi_segment_t *)(pa & MI_SEG_MASK);
 		size_t slice_idx = (pa & MI_SEG_OFFSET_MASK) >> MI_SLICE_SHIFT;
@@ -453,7 +450,7 @@ hidden __attribute__((__noinline__)) void __minano_flush_mag_entries(
 }
 
 static __attribute__((__noinline__)) void free_local_slow(
-	mi_heap_t *h, mi_segment_t *seg, mi_page_t *page, void *p, uint32_t idx, uintptr_t tag)
+	mi_heap_t *h, mi_segment_t *seg, mi_page_t *page, void *p, uint32_t idx)
 {
 	int pb = __atomic_load_n(&__minano_perturb, __ATOMIC_RELAXED);
 	if (pb)
@@ -465,7 +462,7 @@ static __attribute__((__noinline__)) void free_local_slow(
 		if (cap > 0) {
 			uint32_t w = idx >> MI_BMAP_SHIFT;
 			mi_bmap_t bit = MI_BMAP_ONE << (idx & MI_BMAP_MASK);
-			store_slot_tag_ordered(p, tag);
+			store_slot_tag_ordered(p, h->secret_copy);
 			mi_check_no_concurrent_xfree(page, w, bit);
 			__minano_flush_mag_entries(h, bin, cap >> 1);
 			uint32_t top = h->mag_hdr[bin].top;
@@ -477,7 +474,7 @@ static __attribute__((__noinline__)) void free_local_slow(
 	}
 
 	if (pb)
-		store_slot_tag_ordered(p, tag);
+		store_slot_tag_ordered(p, h->secret_copy);
 	__minano_return_slot_to_page(h, seg, page, p, idx, pb ? 1 : 0);
 	check_heap_pending_trim(h);
 }
@@ -510,13 +507,10 @@ static __attribute__((__noinline__)) void free_no_tls_slow(void *p)
 		a_crash();
 
 	mi_heap_t *h = __minano_get_or_init_heap();
-	uint64_t secret = h ? h->secret_copy : __minano_secret;
-	uintptr_t tag = mi_free_tag(v, secret);
-	if (MI_UNLIKELY(__atomic_load_n(mi_slot_tag_cptr(p), __ATOMIC_ACQUIRE) == tag))
-		a_crash();
+	mi_forbid_free_tag(p, h ? h->secret_copy : __minano_secret);
 
 	if (h && __atomic_load_n(&page->owner_heap, __ATOMIC_ACQUIRE) == (uintptr_t)h) {
-		free_local_slow(h, seg, page, p, (uint32_t)idx, tag);
+		free_local_slow(h, seg, page, p, (uint32_t)idx);
 		return;
 	}
 
@@ -582,9 +576,7 @@ void __libc_free(void *p)
 	if (MI_UNLIKELY(!(__atomic_load_n(&page->owner_bmap[w], __ATOMIC_RELAXED) & bit)))
 		a_crash();
 
-	uintptr_t tag = mi_free_tag(v, h->secret_copy);
-	if (MI_UNLIKELY(__atomic_load_n(mi_slot_tag_cptr(p), __ATOMIC_ACQUIRE) == tag))
-		a_crash();
+	mi_forbid_free_tag(p, h->secret_copy);
 
 	if (MI_UNLIKELY(!is_local)) {
 		__minano_xfree_publish_slot(page, p, w, bit);
@@ -598,7 +590,7 @@ void __libc_free(void *p)
 		uint32_t top = h->mag_hdr[bin].top;
 		uint32_t cap = h->mag_hdr[bin].cap;
 		if (MI_LIKELY(top < cap)) {
-			store_slot_tag_ordered(p, tag);
+			store_slot_tag_ordered(p, h->secret_copy);
 			mi_check_no_concurrent_xfree(page, w, bit);
 			h->mag_slots[bin][top] = v ^ h->mag_key;
 			__atomic_store_n(&h->mag_hdr[bin].top, (uint16_t)(top + 1), __ATOMIC_RELAXED);
@@ -606,7 +598,7 @@ void __libc_free(void *p)
 		}
 	}
 
-	free_local_slow(h, seg, page, p, (uint32_t)idx, tag);
+	free_local_slow(h, seg, page, p, (uint32_t)idx);
 }
 
 static inline mi_page_t *validate_seg_live_page(uintptr_t v, mi_segment_t **seg_out)
@@ -626,9 +618,7 @@ static inline mi_page_t *validate_seg_live_page(uintptr_t v, mi_segment_t **seg_
 		a_crash();
 	if (MI_UNLIKELY(__atomic_load_n(&page->xfree_bmap[idx >> MI_BMAP_SHIFT], __ATOMIC_ACQUIRE) & bit))
 		a_crash();
-	if (MI_UNLIKELY(__atomic_load_n(mi_slot_tag_cptr((const void *)v), __ATOMIC_ACQUIRE) ==
-	                mi_free_tag(v, __minano_secret)))
-		a_crash();
+	mi_forbid_free_tag((const void *)v, __minano_secret);
 	if (seg_out)
 		*seg_out = seg;
 	return page;
@@ -729,9 +719,7 @@ static void *aligned_alloc_internal(size_t align, size_t len, int check_replaced
 							__atomic_store_n(&h->mag_hdr[bin].top, (uint16_t)top, __ATOMIC_RELAXED);
 							uintptr_t pa = h->mag_slots[bin][top] ^ h->mag_key;
 							void *p = (void *)pa;
-							if (MI_UNLIKELY(*mi_slot_tag_cptr(p) != mi_free_tag(pa, h->secret_copy)))
-								a_crash();
-							*mi_slot_tag_ptr(p) = 0;
+							mi_consume_free_tag(p, h->secret_copy);
 							return p;
 						}
 					}

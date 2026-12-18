@@ -494,7 +494,6 @@ static void fork_salvage_vanished_heap(mi_heap_t *cur)
 	if (!__minano_seg_bmap)
 		return;
 	uintptr_t mkey = cur->mag_key;
-	uint64_t secret = __minano_secret;
 	for (int b = 0; b < MI_MAG_BINS; b++) {
 		uint32_t top = cur->mag_hdr[b].top;
 		if (top > MI_MAG_SLOTS)
@@ -516,7 +515,7 @@ static void fork_salvage_vanished_heap(mi_heap_t *cur)
 			uint64_t idx = mi_rotr64(pa - page->data_start, page->shift) * page->inv64_odd;
 			if (idx >= page->capacity)
 				continue;
-			if (*mi_slot_tag_cptr((const void *)pa) != mi_free_tag(pa, secret))
+			if (!mi_slot_tag_eq((const void *)pa, __minano_secret))
 				continue;
 			uint32_t w = (uint32_t)(idx >> MI_BMAP_SHIFT);
 			mi_bmap_t bit = MI_BMAP_ONE << (idx & MI_BMAP_MASK);
