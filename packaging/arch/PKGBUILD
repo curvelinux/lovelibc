@@ -4,14 +4,14 @@ pkgver=0
 pkgrel=1
 pkgdesc='Coexisting standalone Linux C standard library, dynamic linker, and Clang wrappers'
 arch=('x86_64')
-url='https://github.com/buhflipexplode/lovelibc'
+url='https://github.com/curvelinux/lovelibc'
 license=('MIT')
 depends=('clang' 'lld')
 makedepends=('git')
 provides=('lovelibc')
 conflicts=('lovelibc')
 options=('!lto' '!strip' 'staticlibs')
-source=('lovelibc::git+https://github.com/buhflipexplode/lovelibc.git')
+source=('lovelibc::git+https://github.com/curvelinux/lovelibc.git')
 sha256sums=('SKIP')
 
 pkgver() {
