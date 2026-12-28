@@ -33,6 +33,11 @@ for x ; do
             file=lib${x#-l}.a
             set -- "$@" $($cc -print-file-name=$file)
             ;;
+        -lc)
+            # Keep libc in Clang's runtime group so archive helpers
+            # referenced by libc.a are resolved on the next pass.
+            set -- "$@" "$x"
+            ;;
         -l*)
             test "$userlink" && set -- "$@" "$x"
             ;;
@@ -48,4 +53,4 @@ for x ; do
     esac
 done
 
-exec $($cc -print-prog-name=ld) -nostdlib "$@" -lc -dynamic-linker "$ldso"
+exec $($cc -print-prog-name=ld) -nostdlib "$@" -dynamic-linker "$ldso"
