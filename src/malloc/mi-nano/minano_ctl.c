@@ -194,6 +194,18 @@ struct mallinfo2 mallinfo2(void)
 
 int mallopt(int param, int val)
 {
+	if (param == M_MINANO_RECLAIM_PROFILE) {
+		switch (val) {
+		case MI_NANO_RECLAIM_STOCK:
+			return __minano_reclaim_set_budget(MI_RECLAIM_DISABLED);
+		case MI_NANO_RECLAIM_BALANCED:
+			return __minano_reclaim_set_budget((16UL * 1024 * 1024) / MI_SLICE_SIZE);
+		case MI_NANO_RECLAIM_AGGRESSIVE:
+			return __minano_reclaim_set_budget(0);
+		default:
+			return 0;
+		}
+	}
 	if (param == M_MINANO_RECLAIM_BUDGET) {
 		if (val < -1)
 			return 0;

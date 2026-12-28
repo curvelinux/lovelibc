@@ -36,13 +36,39 @@ static int reclaim_global_step(void)
 	return work;
 }
 
+/* Positive budgets favor quiet heaps. Observe slice transitions rather than
+ * taking clocks in malloc/free. Emergency excess retention skips the delay. */
+static int heap_ready(mi_heap_t *h, size_t high, uint64_t now)
+{
+	if (!high || (h->reclaim_dirty > high &&
+			h->reclaim_dirty - high > MI_RECLAIM_URGENT_SLICES))
+		return 1;
+	if (h->reclaim_seen != h->reclaim_activity || !h->reclaim_quiet_since) {
+		h->reclaim_seen = h->reclaim_activity;
+		h->reclaim_quiet_since = now;
+		return 0;
+	}
+	return now - h->reclaim_quiet_since >= MI_RECLAIM_QUIET_NS;
+}
+
 static int reclaim_round(size_t high)
 {
+	uint64_t now = 0;
+	if (high) {
+		struct timespec ts;
+		if (clock_gettime(CLOCK_MONOTONIC, &ts))
+			return 0;
+		now = (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+	}
 	int work = 0;
 	if (try_lock(__minano_heaps_lock)) {
 		for (mi_heap_t *h = __minano_active_heaps; h; h = h->next_heap) {
 			if (!try_lock(h->slice_lock))
 				continue;
+			if (!heap_ready(h, high, now)) {
+				mi_slice_unlock(h);
+				continue;
+			}
 			/* The first two empty segments remain reusable. Retire excess
 			 * empty mappings even when their payload is already clean. */
 			mi_segment_t *seg = h->avail_bins[MI_MAX_SPAN_SLICES];
@@ -87,12 +113,18 @@ hidden int __minano_reclaim_set_budget(size_t high)
 			pthread_t thread;
 			pthread_attr_t attr;
 			sigset_t old;
-			pthread_attr_init(&attr);
-			pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-			__block_app_sigs(&old);
-			int err = __pthread_create(&thread, &attr, reclaim_worker, 0);
-			__restore_sigs(&old);
-			pthread_attr_destroy(&attr);
+			int saved_errno = errno;
+			int err = pthread_attr_init(&attr);
+			if (!err) {
+				err = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+				if (!err) {
+					__block_app_sigs(&old);
+					err = __pthread_create(&thread, &attr, reclaim_worker, 0);
+					__restore_sigs(&old);
+				}
+				pthread_attr_destroy(&attr);
+			}
+			errno = saved_errno;
 			__atomic_store_n(&__minano_reclaim_worker_state, err ? 0 : 2, __ATOMIC_RELEASE);
 			if (err)
 				return 0;
@@ -101,4 +133,3 @@ hidden int __minano_reclaim_set_budget(size_t high)
 	__atomic_store_n(&__minano_reclaim_budget, high, __ATOMIC_RELEASE);
 	return 1;
 }
-

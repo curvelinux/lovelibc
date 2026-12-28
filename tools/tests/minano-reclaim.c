@@ -83,11 +83,15 @@ static void check_fork(void)
 int main(void)
 {
 	assert(!mallopt(M_MINANO_RECLAIM_BUDGET, -2));
-	assert(mallopt(M_MINANO_RECLAIM_BUDGET, -1));
+	assert(!mallopt(M_MINANO_RECLAIM_PROFILE, -1));
+	assert(!mallopt(M_MINANO_RECLAIM_PROFILE, 3));
+	assert(mallopt(M_MINANO_RECLAIM_PROFILE, MI_NANO_RECLAIM_STOCK));
+	exercise();
+	assert(mallopt(M_MINANO_RECLAIM_PROFILE, MI_NANO_RECLAIM_BALANCED));
 	exercise();
 	assert(mallopt(M_MINANO_RECLAIM_BUDGET, 8 * 1024 * 1024));
 	exercise();
-	assert(mallopt(M_MINANO_RECLAIM_BUDGET, 0));
+	assert(mallopt(M_MINANO_RECLAIM_PROFILE, MI_NANO_RECLAIM_AGGRESSIVE));
 	exercise();
 	parked_reclaim();
 	check_fork();

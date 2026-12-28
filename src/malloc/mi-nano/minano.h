@@ -119,6 +119,8 @@
 #define MI_TRIM_BATCH_SIZE         16U
 #define MI_RECLAIM_DRAIN_FREES     32U
 #define MI_RECLAIM_EMPTY_MAX       64U /* fallback if the worker falls behind */
+#define MI_RECLAIM_QUIET_NS        UINT64_C(50000000)
+#define MI_RECLAIM_URGENT_SLICES   ((128UL * 1024 * 1024) / MI_SLICE_SIZE)
 #define MI_RECLAIM_DISABLED        SIZE_MAX
 
 /* Page cross-thread retirement states (mi_page_t::xfree_state) */
@@ -308,6 +310,9 @@ typedef struct mi_heap {
 	mi_segment_t *reclaim_tail;
 	size_t reclaim_dirty;
 	uint32_t reclaim_empty;
+	uint64_t reclaim_activity;
+	uint64_t reclaim_seen;
+	uint64_t reclaim_quiet_since;
 	uint8_t reclaim_draining;
 	uint8_t drain_frees; /* owner-only slow free streak */
 	mi_segment_t *avail_bins[MI_SLICES_PER_SEG];

@@ -145,6 +145,8 @@ static void heap_avail_update_locked(mi_heap_t *h, mi_segment_t *seg, int promot
 hidden void __minano_heap_avail_sync_locked(mi_heap_t *h, mi_segment_t *seg)
 {
 	heap_avail_update_locked(h, seg, 0);
+	if (mi_reclaim_enabled())
+		h->reclaim_activity++;
 	__minano_reclaim_sync_locked(h, seg);
 }
 
