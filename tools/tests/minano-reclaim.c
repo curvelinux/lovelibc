@@ -7,6 +7,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
 
 enum { N = 2048 };
 static unsigned char *objects[N];
@@ -40,6 +43,43 @@ static void exercise(void)
 		free(objects[i]);
 }
 
+static void parked_reclaim(void)
+{
+	/* The caller has freed every object. No owner-side trim or allocation
+	 * is needed for the worker to make progress. */
+	struct timespec delay = {0, 100000000};
+	for (unsigned i = 0; i < 100; i++) {
+		if (mallinfo2().arena <= 16 * 1024 * 1024)
+			return;
+		nanosleep(&delay, 0);
+	}
+	assert(!"worker did not reclaim the idle heap");
+}
+
+static void check_fork(void)
+{
+	unsigned char *p = malloc(65536);
+	assert(p);
+	memset(p, 0x71, 65536);
+	pid_t pid = fork();
+	assert(pid >= 0);
+	if (!pid) {
+		for (size_t i = 0; i < 65536; i++)
+			assert(p[i] == 0x71);
+		free(p);
+		/* Re-entering the opt-in profile starts a new child worker. */
+		assert(mallopt(M_MINANO_RECLAIM_BUDGET, 0));
+		exercise();
+		parked_reclaim();
+		_exit(0);
+	}
+	int status = 0;
+	assert(waitpid(pid, &status, 0) == pid);
+	assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	assert(p[0] == 0x71 && p[65535] == 0x71);
+	free(p);
+}
+
 int main(void)
 {
 	assert(!mallopt(M_MINANO_RECLAIM_BUDGET, -2));
@@ -49,6 +89,8 @@ int main(void)
 	exercise();
 	assert(mallopt(M_MINANO_RECLAIM_BUDGET, 0));
 	exercise();
+	parked_reclaim();
+	check_fork();
 	assert(mallopt(M_MINANO_RECLAIM_BUDGET, -1));
 	exercise();
 	malloc_trim(0);

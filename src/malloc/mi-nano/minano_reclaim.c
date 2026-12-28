@@ -34,6 +34,14 @@ hidden void __minano_reclaim_sync_locked(mi_heap_t *h, mi_segment_t *seg)
 {
 	if (!seg->reclaim_tracked)
 		return;
+	unsigned empty = !seg->used_slices;
+	if (seg->reclaim_empty != empty) {
+		if (empty)
+			h->reclaim_empty++;
+		else
+			h->reclaim_empty--;
+		seg->reclaim_empty = empty;
+	}
 	uint32_t old = seg->reclaim_mask;
 	uint32_t now = seg->free_slices & seg->dirty_slices;
 	if (old == now)
@@ -54,6 +62,9 @@ hidden void __minano_reclaim_untrack_locked(mi_heap_t *h, mi_segment_t *seg)
 		h->reclaim_dirty -= (unsigned)__builtin_popcount(seg->reclaim_mask);
 		unlink_dirty(h, seg);
 	}
+	if (seg->reclaim_empty)
+		h->reclaim_empty--;
+	seg->reclaim_empty = 0;
 	seg->reclaim_mask = 0;
 	seg->reclaim_tracked = 0;
 }
@@ -84,12 +95,14 @@ hidden int __minano_reclaim_heap_step_locked(mi_heap_t *h, size_t high)
 	return 1;
 }
 
-hidden void __minano_reclaim_owner_step(mi_heap_t *h)
+/* Only mallopt's opt-in worker sets this state. Keep the fork reset in
+ * the core so ordinary static allocations do not pull in thread creation. */
+hidden int __minano_reclaim_worker_state;
+
+hidden void __minano_reclaim_fork_child(void)
 {
-	size_t high = __atomic_load_n(&__minano_reclaim_budget, __ATOMIC_ACQUIRE);
-	if (high == MI_RECLAIM_DISABLED)
-		return;
-	mi_slice_lock(h);
-	__minano_reclaim_heap_step_locked(h, high);
-	mi_slice_unlock(h);
+	/* The worker does not survive fork(). The child stays on the original
+	 * policy until it explicitly opts in again. No thread creation here. */
+	__atomic_store_n(&__minano_reclaim_budget, MI_RECLAIM_DISABLED, __ATOMIC_RELAXED);
+	__atomic_store_n(&__minano_reclaim_worker_state, 0, __ATOMIC_RELAXED);
 }

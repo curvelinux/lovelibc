@@ -198,8 +198,7 @@ int mallopt(int param, int val)
 		if (val < -1)
 			return 0;
 		size_t high = val < 0 ? MI_RECLAIM_DISABLED : (size_t)val / MI_SLICE_SIZE;
-		__atomic_store_n(&__minano_reclaim_budget, high, __ATOMIC_RELEASE);
-		return 1;
+		return __minano_reclaim_set_budget(high);
 	}
 	int ok = 0;
 

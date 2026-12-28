@@ -475,7 +475,6 @@ static __attribute__((__noinline__)) void free_local_slow(
 			h->mag_slots[bin][top] = (uintptr_t)p ^ h->mag_key;
 			__atomic_store_n(&h->mag_hdr[bin].top, (uint16_t)(top + 1), __ATOMIC_RELAXED);
 			check_heap_pending_trim(h);
-			if (reclaim) __minano_reclaim_owner_step(h);
 			return;
 		}
 	}
@@ -484,7 +483,6 @@ static __attribute__((__noinline__)) void free_local_slow(
 		store_slot_tag_ordered(p, h->secret_copy);
 	__minano_return_slot_to_page(h, seg, page, p, idx, pb ? 1 : 0);
 	check_heap_pending_trim(h);
-	if (reclaim) __minano_reclaim_owner_step(h);
 }
 
 static __attribute__((__noinline__)) void free_no_tls_slow(void *p)

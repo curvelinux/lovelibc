@@ -662,6 +662,7 @@ void __malloc_atfork(int who)
 	}
 
 	atfork_reset_locks_and_inflight();
+	__minano_reclaim_fork_child();
 
 	struct pthread *self = __pthread_self();
 	mi_heap_t *self_h = self ? (mi_heap_t *)self->malloc_tls : 0;

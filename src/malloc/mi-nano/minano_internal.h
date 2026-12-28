@@ -55,7 +55,9 @@ extern hidden size_t __minano_reclaim_budget; /* high watermark in slices */
 hidden void __minano_reclaim_sync_locked(mi_heap_t *h, mi_segment_t *seg);
 hidden void __minano_reclaim_untrack_locked(mi_heap_t *h, mi_segment_t *seg);
 hidden int __minano_reclaim_heap_step_locked(mi_heap_t *h, size_t high);
-hidden void __minano_reclaim_owner_step(mi_heap_t *h);
+hidden int __minano_reclaim_set_budget(size_t high);
+hidden void __minano_reclaim_fork_child(void);
+hidden int __minano_reclaim_empty_locked(mi_heap_t *h, mi_segment_t *seg);
 static inline int mi_reclaim_enabled(void)
 {
 	return __atomic_load_n(&__minano_reclaim_budget, __ATOMIC_RELAXED) != MI_RECLAIM_DISABLED;
