@@ -33,6 +33,8 @@ size_t malloc_usable_size(void *);
 #define M_PERTURB        (-6)
 #define M_ARENA_TEST     (-7)
 #define M_ARENA_MAX      (-8)
+/* mi-nano only: dirty free bytes per heap (-1 disables automatic reclamation). */
+#define M_MINANO_RECLAIM_BUDGET (-1000)
 
 int mallopt(int, int);
 int malloc_trim(size_t);

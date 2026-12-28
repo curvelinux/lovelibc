@@ -145,6 +145,7 @@ static void heap_avail_update_locked(mi_heap_t *h, mi_segment_t *seg, int promot
 hidden void __minano_heap_avail_sync_locked(mi_heap_t *h, mi_segment_t *seg)
 {
 	heap_avail_update_locked(h, seg, 0);
+	__minano_reclaim_sync_locked(h, seg);
 }
 
 static inline mi_segment_t *heap_find_avail_seg_locked(mi_heap_t *h, unsigned k, int *out_s)
@@ -191,24 +192,31 @@ static int heap_try_mark_warm_seg_locked(mi_segment_t *seg)
 	}
 }
 
+/* Only discard free dirty slices; never mark failed advice as clean. */
 hidden void __minano_seg_purge_slices(mi_segment_t *seg, uint32_t mask, size_t *trimmed_bytes)
 {
+	mask &= seg->free_slices & seg->dirty_slices;
 	while (mask) {
 		unsigned s = (unsigned)__builtin_ctz(mask);
-		if (__madvise((unsigned char *)seg + ((size_t)s << MI_SLICE_SHIFT),
-				MI_SLICE_SIZE, MADV_DONTNEED) == 0 && trimmed_bytes)
-			*trimmed_bytes += MI_SLICE_SIZE;
+		uint32_t bit = 1U << s;
+		if (__syscall(SYS_madvise, (unsigned char *)seg + ((size_t)s << MI_SLICE_SHIFT),
+				MI_SLICE_SIZE, MADV_DONTNEED) == 0) {
+			seg->dirty_slices &= ~bit;
+			if (trimmed_bytes)
+				*trimmed_bytes += MI_SLICE_SIZE;
+		}
 		mask &= mask - 1u;
+	}
+	if (seg->reclaim_tracked) {
+		if (!seg->dirty_slices)
+			__minano_heap_unmark_warm_seg_locked(seg);
+		__minano_reclaim_sync_locked((mi_heap_t *)seg->owner_heap, seg);
 	}
 }
 
 hidden void __minano_seg_purge_free_dirty(mi_segment_t *seg, size_t *trimmed_bytes)
 {
-	uint32_t pmask = seg->free_slices & seg->dirty_slices;
-	if (pmask) {
-		__minano_seg_purge_slices(seg, pmask, trimmed_bytes);
-		seg->dirty_slices &= ~pmask;
-	}
+	__minano_seg_purge_slices(seg, seg->free_slices & seg->dirty_slices, trimmed_bytes);
 }
 
 static int init_fresh_segment(mi_segment_t *seg, uintptr_t owner)
@@ -315,6 +323,7 @@ hidden void __minano_heap_add_segment_locked(mi_heap_t *h, mi_segment_t *seg)
 	h->seg_head = seg;
 	h->cur_seg = seg;
 	h->seg_count++;
+	seg->reclaim_tracked = 1;
 	__minano_heap_avail_sync_locked(h, seg);
 	__atomic_store_n(&h->fast_seg, (uintptr_t)seg, __ATOMIC_RELEASE);
 }
@@ -323,6 +332,7 @@ hidden void __minano_heap_add_segment_locked(mi_heap_t *h, mi_segment_t *seg)
 hidden void __minano_heap_remove_segment_locked(mi_heap_t *h, mi_segment_t *seg)
 {
 	__minano_heap_avail_remove_locked(h, seg);
+	__minano_reclaim_untrack_locked(h, seg);
 	if (seg->prev)
 		seg->prev->next = seg->next;
 	else
@@ -414,13 +424,12 @@ hidden void __minano_release_empty_segment(mi_segment_t *seg, int keep_warm)
 
 	if (seg->dirty_slices) {
 		__minano_seg_purge_slices(seg, seg->dirty_slices, 0);
-		seg->dirty_slices = 0;
 	}
 
 	int do_unmap = 0;
 	mi_seg_lock();
 	size_t max_cached = libc.threaded ? MI_GLOBAL_MAX_FREE_SEGS : MI_SINGLE_THR_FREE_SEGS;
-	if (__minano_free_seg_cnt < max_cached) {
+	if (!seg->dirty_slices && __minano_free_seg_cnt < max_cached) {
 		cache_free_seg_locked(seg);
 	} else {
 		mi_seg_bmap_clear((uintptr_t)seg);

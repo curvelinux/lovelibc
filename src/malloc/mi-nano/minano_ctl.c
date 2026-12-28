@@ -59,13 +59,15 @@ int malloc_trim(size_t pad)
 
 	if (pad > 0) {
 		mi_seg_lock();
+		size_t warm = 0;
 		for (mi_segment_t *seg = __minano_free_segs; seg; seg = seg->next) {
 			if (seg->dirty_slices) {
 				__minano_seg_purge_slices(seg, seg->dirty_slices, &trimmed_bytes);
-				seg->dirty_slices = 0;
+				if (seg->dirty_slices)
+					warm++;
 			}
 		}
-		__atomic_store_n(&__minano_warm_seg_cnt, 0, __ATOMIC_RELAXED);
+		__atomic_store_n(&__minano_warm_seg_cnt, warm, __ATOMIC_RELAXED);
 		mi_seg_unlock();
 	}
 
@@ -192,6 +194,13 @@ struct mallinfo2 mallinfo2(void)
 
 int mallopt(int param, int val)
 {
+	if (param == M_MINANO_RECLAIM_BUDGET) {
+		if (val < -1)
+			return 0;
+		size_t high = val < 0 ? MI_RECLAIM_DISABLED : (size_t)val / MI_SLICE_SIZE;
+		__atomic_store_n(&__minano_reclaim_budget, high, __ATOMIC_RELEASE);
+		return 1;
+	}
 	int ok = 0;
 
 	mi_huge_lock();

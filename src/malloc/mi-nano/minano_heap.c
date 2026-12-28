@@ -300,6 +300,7 @@ hidden void __malloc_thread_cleanup(void)
 	h->seg_count = 0;
 	while (seg) {
 		mi_segment_t *next_seg = seg->next;
+		__minano_reclaim_untrack_locked(h, seg);
 		seg->prev = seg->next = 0;
 		seg->avail_prev = seg->avail_next = 0;
 		seg->avail_bin = 0;
@@ -602,6 +603,7 @@ static void atfork_abandon_vanished_heap(mi_heap_t *cur, mi_segment_t **empty_se
 	cur->seg_count = 0;
 	while (seg) {
 		mi_segment_t *next_seg = seg->next;
+		__minano_reclaim_untrack_locked(cur, seg);
 		seg->is_warm_empty = 0;
 		seg->avail_prev = seg->avail_next = 0;
 		seg->avail_bin = 0;
