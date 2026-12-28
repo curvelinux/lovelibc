@@ -719,9 +719,9 @@ int main(void) {
 	return 0;
 }
 EOF
-	musl_cc -O2 -D_FORTIFY_SOURCE=2 "$TMPD/smoke.c" -o "$TMPD/smoke_dyn" -lpthread -ldl -lm
+	musl_cc -O2 -D_FORTIFY_SOURCE=2 -Wl,--eh-frame-hdr "$TMPD/smoke.c" -o "$TMPD/smoke_dyn" -lpthread -ldl -lm
 	run_dyn "$TMPD/smoke_dyn"
-	musl_cc -O2 -D_FORTIFY_SOURCE=2 -DSTATIC_BUILD -static "$TMPD/smoke.c" -o "$TMPD/smoke_sta" -lpthread -lm
+	musl_cc -O2 -D_FORTIFY_SOURCE=2 -DSTATIC_BUILD -static -Wl,--eh-frame-hdr "$TMPD/smoke.c" -o "$TMPD/smoke_sta" -lpthread -lm
 	"$TMPD/smoke_sta"
 
 	# 5.2 ISO C23 Const-Preserving _Generic & Runtime Smoke
