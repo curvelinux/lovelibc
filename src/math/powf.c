@@ -129,6 +129,9 @@ float powf(float x, float y)
 
 	ix = asuint(x);
 	iy = asuint(y);
+	/* Avoid rounding an exact identity through log2 and exp2. */
+	if (iy == 0x3f800000)
+		return 2 * ix > 2u * 0x7f800000 ? x + x : x;
 	if (predict_false(ix - 0x00800000 >= 0x7f800000 - 0x00800000 ||
 			  zeroinfnan(iy))) {
 		/* Either (x < 0x1p-126 or inf or nan) or (y is 0 or inf or nan).  */
