@@ -737,6 +737,57 @@ EOF
 	musl_cc -O2 -D_FORTIFY_SOURCE=2 -DSTATIC_BUILD -static -Wl,--eh-frame-hdr "$TMPD/smoke.c" -o "$TMPD/smoke_sta" -lpthread -lm
 	run_case "$TMPD/smoke_sta"
 
+	# Keep compiler runtime references in libc.a, even with no user -l options.
+	cat > "$TMPD/complex.c" <<'EOF'
+#include <assert.h>
+#include <complex.h>
+int main(void)
+{
+	assert(cpowf(1, 2) == 1);
+	assert(cpow(1, 2) == 1);
+	assert(cpowl(1, 2) == 1);
+	return 0;
+}
+EOF
+	musl_cc -O2 -fno-builtin -static "$TMPD/complex.c" -o "$TMPD/complex"
+	run_case "$TMPD/complex"
+	if [ -x "$PREFIX/bin/lovelibc-clang" ]; then
+		lovelibc_cc -O2 -fno-builtin -static "$TMPD/complex.c" -o "$TMPD/complex_lc"
+		run_case "$TMPD/complex_lc"
+	fi
+
+	cat > "$TMPD/math_flags.c" <<'EOF'
+#include <assert.h>
+#include <fenv.h>
+#include <float.h>
+#include <math.h>
+#pragma STDC FENV_ACCESS ON
+int main(void)
+{
+	const int flags = FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW | FE_UNDERFLOW | FE_INEXACT;
+	assert(fesetround(FE_TONEAREST) == 0);
+	for (int sign = -1; sign <= 1; sign += 2) {
+		long double z = sign * LDBL_MIN;
+		long double expected = sign * 0x1.fffffffffffffffcp-16383L;
+		feclearexcept(FE_ALL_EXCEPT);
+		assert(fmal(-sign * 0x1p-10000L, 0x1.0000000000001p-6445L, z) == expected);
+		assert(fetestexcept(flags) == (FE_INEXACT | FE_UNDERFLOW));
+		feclearexcept(FE_ALL_EXCEPT);
+		assert(fmal(-sign * 0x1p-10000L, 0x1p-6445L, z) == expected);
+		assert(fetestexcept(flags) == 0);
+	}
+	assert(fesetround(FE_UPWARD) == 0);
+	feclearexcept(FE_ALL_EXCEPT);
+	assert(powf(FLT_MAX, 1) == FLT_MAX);
+	assert(powf(-FLT_TRUE_MIN, 1) == -FLT_TRUE_MIN);
+	assert(signbit(powf(-0.0f, 1)));
+	assert(fetestexcept(flags) == 0);
+	return 0;
+}
+EOF
+	musl_cc -std=c11 -O2 -fno-builtin -frounding-math "$TMPD/math_flags.c" -o "$TMPD/math_flags" -lm
+	run_case run_dyn "$TMPD/math_flags"
+
 	# 5.2 ISO C23 Const-Preserving _Generic & Runtime Smoke
 	# A draft C2x mode may accept the flag without enabling the final
 	# C23 interfaces in our headers. Probe only the language version so
