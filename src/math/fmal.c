@@ -118,11 +118,17 @@ static inline long double add_and_denormalize(long double a, long double b, int 
 	 */
 	if (sum.lo != 0) {
 		u.f = sum.hi;
-		bits_lost = -u.i.se - scale + 1;
+		bits_lost = -(u.i.se & 0x7fff) - scale + 1;
 		if ((bits_lost != 1) ^ LASTBIT(u))
 			sum.hi = nextafterl(sum.hi, INFINITY * sum.lo);
 	}
-	return scalbnl(sum.hi, scale);
+	long double result = scalbnl(sum.hi, scale);
+#ifdef FE_UNDERFLOW
+	/* Scaling may be exact even though rounding discarded sum.lo. */
+	if (sum.lo != 0 && fabsl(result) < LDBL_MIN)
+		feraiseexcept(FE_UNDERFLOW);
+#endif
+	return result;
 }
 
 /*
