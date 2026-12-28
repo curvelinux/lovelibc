@@ -287,3 +287,12 @@ on x86_64, aarch64, and i386 with Clang, and on x86_64 with GCC and
 _FORTIFY_SOURCE=2):
 
     sh /path/to/lovelibc/tools/verify-compat.sh /path/to/install
+
+On native x86_64, verification uses musl-clang when installed and
+otherwise musl-gcc. The summary names the wrapper and reports the
+number of runtime tests executed. The core test explicitly requests
+-Wl,--eh-frame-hdr because its _dl_find_object check needs an EH frame
+header. GCC links without this option may omit that header.
+The const-preserving C23 fixture runs only when the compiler reports
+__STDC_VERSION__ >= 202311L. Draft C2x compilers skip that fixture
+and still run the remaining native checks.

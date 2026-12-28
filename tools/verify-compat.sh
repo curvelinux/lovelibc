@@ -54,8 +54,15 @@ esac
 WORK_TMP="$(mktemp -d)"
 trap 'rm -rf "$WORK_TMP"' EXIT INT TERM HUP
 
+WRAPPER=musl-clang
+COMPILE_ONLY_FLAGS=-Qunused-arguments
+if [ ! -x "$PREFIX/bin/$WRAPPER" ] && [ -x "$PREFIX/bin/musl-gcc" ]; then
+	WRAPPER=musl-gcc
+	COMPILE_ONLY_FLAGS=
+fi
+
 musl_cc() {
-	"$PREFIX/bin/musl-clang" "$@"
+	"$PREFIX/bin/$WRAPPER" "$@"
 }
 
 lovelibc_cc() {
@@ -297,13 +304,19 @@ fi
 
 HOST_ARCH="$(uname -m)"
 RUN_NATIVE=0
-if [ "$ARCH" = "x86_64" ] && [ "$HOST_ARCH" = "x86_64" ] && [ -x "$PREFIX/bin/musl-clang" ]; then
+if [ "$ARCH" = "x86_64" ] && [ "$HOST_ARCH" = "x86_64" ] && [ -x "$PREFIX/bin/$WRAPPER" ]; then
 	RUN_NATIVE=1
 fi
 
 if [ "$RUN_NATIVE" -eq 1 ]; then
 	TMPD="$WORK_TMP/native"
 	mkdir -p "$TMPD"
+
+	NATIVE_COUNT=0
+	run_case() {
+		NATIVE_COUNT=$((NATIVE_COUNT + 1))
+		"$@"
+	}
 
 	# 5.1 Core ABI, Fortify, Threading, Math, Regex, & Syscall Smoke (dyn + static)
 	cat > "$TMPD/smoke.c" <<'EOF'
@@ -720,16 +733,28 @@ int main(void) {
 }
 EOF
 	musl_cc -O2 -D_FORTIFY_SOURCE=2 -Wl,--eh-frame-hdr "$TMPD/smoke.c" -o "$TMPD/smoke_dyn" -lpthread -ldl -lm
-	run_dyn "$TMPD/smoke_dyn"
+	run_case run_dyn "$TMPD/smoke_dyn"
 	musl_cc -O2 -D_FORTIFY_SOURCE=2 -DSTATIC_BUILD -static -Wl,--eh-frame-hdr "$TMPD/smoke.c" -o "$TMPD/smoke_sta" -lpthread -lm
-	"$TMPD/smoke_sta"
+	run_case "$TMPD/smoke_sta"
 
 	# 5.2 ISO C23 Const-Preserving _Generic & Runtime Smoke
-	C23_FLAG="-std=c2x"
-	if musl_cc -std=c23 -x c /dev/null -fsyntax-only >/dev/null 2>&1; then
-		C23_FLAG="-std=c23"
-	fi
-	cat > "$TMPD/smoke_c23.c" <<'EOF'
+	# A draft C2x mode may accept the flag without enabling the final
+	# C23 interfaces in our headers. Probe only the language version so
+	# a regression in those interfaces still fails the actual fixture.
+	cat > "$TMPD/c23_version.c" <<'EOF'
+#if !defined(__STDC_VERSION__) || __STDC_VERSION__ < 202311L
+#error Final C23 required
+#endif
+EOF
+	C23_FLAG=
+	for flag in -std=c23 -std=c2x; do
+		if musl_cc "$flag" -fsyntax-only "$TMPD/c23_version.c" >/dev/null 2>&1; then
+			C23_FLAG=$flag
+			break
+		fi
+	done
+	if [ -n "$C23_FLAG" ]; then
+		cat > "$TMPD/smoke_c23.c" <<'EOF'
 #define _ISOC2Y_SOURCE
 #include <assert.h>
 #include <inttypes.h>
@@ -787,8 +812,11 @@ int main(void) {
 	return 0;
 }
 EOF
-	musl_cc "$C23_FLAG" -O2 -D_FORTIFY_SOURCE=2 "$TMPD/smoke_c23.c" -o "$TMPD/smoke_c23"
-	run_dyn "$TMPD/smoke_c23"
+		musl_cc "$C23_FLAG" -O2 -D_FORTIFY_SOURCE=2 "$TMPD/smoke_c23.c" -o "$TMPD/smoke_c23"
+		run_case run_dyn "$TMPD/smoke_c23"
+	else
+		printf 'verify-compat: SKIP final C23 fixture (%s requires __STDC_VERSION__ >= 202311L)\n' "$WRAPPER"
+	fi
 
 	# 5.3 Dynamic Linker RTLD_NEXT Ordering & Constructor (argc, argv, envp) Args
 	cat > "$TMPD/ctor_arg.c" <<'EOF'
@@ -839,7 +867,7 @@ int main(void) {
 }
 EOF
 	musl_cc -O2 "$TMPD/dl_next_order.c" -o "$TMPD/dl_next_order" -Wl,--no-as-needed -lm "$TMPD/libinterpose.so" -Wl,-rpath,"$TMPD"
-	run_dyn "$TMPD/dl_next_order"
+	run_case run_dyn "$TMPD/dl_next_order"
 
 	# 5.4 Seccomp SIGSYS Delivery Under Internal Signal Blocking
 	cat > "$TMPD/seccomp_sigsys.c" <<'EOF'
@@ -922,7 +950,7 @@ int main(void) { return 0; }
 #endif
 EOF
 	musl_cc -O2 -Wall -Werror "$TMPD/seccomp_sigsys.c" -o "$TMPD/seccomp_sigsys"
-	run_dyn "$TMPD/seccomp_sigsys"
+	run_case run_dyn "$TMPD/seccomp_sigsys"
 
 	# RTLD_LOCAL dlopen + RTLD_NEXT resolution + multithreaded dynamic TLS
 	cat > "$TMPD/dl_local_next.c" <<'EOF'
@@ -950,7 +978,7 @@ int main(int argc, char **argv) {
 }
 EOF
 	musl_cc -O2 "$TMPD/dl_local_next.c" -o "$TMPD/dl_local_next" -ldl
-	run_dyn "$TMPD/dl_local_next" "$TMPD/libctorarg.so" "$TMPD/libinterpose.so"
+	run_case run_dyn "$TMPD/dl_local_next" "$TMPD/libctorarg.so" "$TMPD/libinterpose.so"
 
 	cat > "$TMPD/tls_mod.c" <<'EOF'
 __thread int tls_mod_val = 4242;
@@ -1024,7 +1052,7 @@ int main(int argc, char **argv) {
 }
 EOF
 	musl_cc -O2 "$TMPD/mt_dl_tls.c" -o "$TMPD/mt_dl_tls" -lpthread -ldl
-	run_dyn "$TMPD/mt_dl_tls" "$TMPD/libtlsmod.so"
+	run_case run_dyn "$TMPD/mt_dl_tls" "$TMPD/libtlsmod.so"
 
 	# 5.5 Extended Linux/Systemd API & R_X86_64_COPY Preload Smoke
 	cat > "$TMPD/posix_err.c" <<'EOF'
@@ -1294,7 +1322,7 @@ int main(int argc, char **argv) {
 EOF
 	musl_cc -O2 "$TMPD/systemd_compat.c" "$TMPD/posix_err.o" -o "$TMPD/systemd_compat"
 	mkdir -p "$TMPD/sc_work"
-	run_dyn "$TMPD/systemd_compat" "$TMPD/sc_work"
+	run_case run_dyn "$TMPD/systemd_compat" "$TMPD/sc_work"
 
 	cat > "$TMPD/preload_noop.c" <<'EOF'
 int preload_noop_marker(void) { return 77; }
@@ -1312,7 +1340,7 @@ int main(void) {
 }
 EOF
 	musl_cc -no-pie -O2 "$TMPD/relcopy_stdout.c" -o "$TMPD/relcopy_stdout"
-	expect_line "REL_COPY_PRELOAD_OK" env LD_PRELOAD="$TMPD/libpreload_noop.so" "$LIBC" "$TMPD/relcopy_stdout"
+	run_case expect_line "REL_COPY_PRELOAD_OK" env LD_PRELOAD="$TMPD/libpreload_noop.so" "$LIBC" "$TMPD/relcopy_stdout"
 
 	# 5.6 Kernel UAPI Bidirectional Inclusion-Order Hygiene
 	if [ -d /usr/include/linux ] && [ -d /usr/include/asm ]; then
@@ -1358,8 +1386,8 @@ int main(void) {
 	return a.s6_addr[0] + (int)stx.stx_mask;
 }
 EOF
-		musl_cc -std=c11 -Wall -Werror -Qunused-arguments -isystem "$TMPD/uapi_inc" -c "$TMPD/uapi_order1.c" -o "$TMPD/uapi_order1.o"
-		musl_cc -std=c11 -Wall -Werror -Qunused-arguments -isystem "$TMPD/uapi_inc" -c "$TMPD/uapi_order2.c" -o "$TMPD/uapi_order2.o"
+		musl_cc -std=c11 -Wall -Werror $COMPILE_ONLY_FLAGS -isystem "$TMPD/uapi_inc" -c "$TMPD/uapi_order1.c" -o "$TMPD/uapi_order1.o"
+		musl_cc -std=c11 -Wall -Werror $COMPILE_ONLY_FLAGS -isystem "$TMPD/uapi_inc" -c "$TMPD/uapi_order2.c" -o "$TMPD/uapi_order2.o"
 	fi
 
 	# 5.7 Coexistence Wrapper (lovelibc-clang / lovelibc-run) & Static-PIE Checks
@@ -1387,7 +1415,7 @@ EOF
 			"$READELF_TOOL" -l "$TMPD/coexist_app" | grep -q "ld-lovelibc-x86_64\.so\.1" || \
 				die "lovelibc-clang binary missing ld-lovelibc PT_INTERP"
 		fi
-		expect_line "COEXIST_WRAPPER_OK" "$PREFIX/bin/lovelibc-run" "$TMPD/coexist_app"
+		run_case expect_line "COEXIST_WRAPPER_OK" "$PREFIX/bin/lovelibc-run" "$TMPD/coexist_app"
 
 		cat > "$TMPD/nolibc_static_pie.c" <<'EOF'
 #include <sys/syscall.h>
@@ -1409,7 +1437,7 @@ EOF
 			! "$READELF_TOOL" -l "$TMPD/nolibc_static_pie" | grep -q "INTERP"
 			! "$READELF_TOOL" -d "$TMPD/nolibc_static_pie" | grep -q "NEEDED"
 		fi
-		"$TMPD/nolibc_static_pie"
+		run_case "$TMPD/nolibc_static_pie"
 
 		mkdir -p "$TMPD/bundled_dir"
 		cat > "$TMPD/bundled_dl.c" <<'EOF'
@@ -1450,16 +1478,16 @@ EOF
 			"$READELF_TOOL" -d "$TMPD/bundled_app" | grep -q "\[libc\.so\]"
 			! "$READELF_TOOL" -d "$TMPD/bundled_app" | grep -q "libc\.so\.6"
 		fi
-		expect_line "BUNDLED_CORE_RPATH_OK" "$PREFIX/bin/lovelibc-run" "$TMPD/bundled_app"
+		run_case expect_line "BUNDLED_CORE_RPATH_OK" "$PREFIX/bin/lovelibc-run" "$TMPD/bundled_app"
 
 		lovelibc_cc -nostdlib -static -Wl,-no-pie,-Ttext-segment=0x700000,-e,_start "$TMPD/nolibc_static_pie.c" -o "$TMPD/ttext_static"
 		if [ -n "$READELF_TOOL" ]; then
 			"$READELF_TOOL" -l "$TMPD/ttext_static" | grep -qE "0x0+700000"
 		fi
-		"$TMPD/ttext_static"
+		run_case "$TMPD/ttext_static"
 
 		lovelibc_cc -O2 -Wall -Werror "$TMPD/coexist_app.c" -lgcc_s -o "$TMPD/coexist_gcc_s"
-		"$PREFIX/bin/lovelibc-run" "$TMPD/coexist_gcc_s" >/dev/null
+		run_case "$PREFIX/bin/lovelibc-run" "$TMPD/coexist_gcc_s" >/dev/null
 	fi
 
 	# 5.8 DSO SONAME Aliasing, Signal Restorer, & dlclose(__cxa_finalize) Order
@@ -1553,7 +1581,7 @@ int main(int argc, char **argv) {
 }
 EOF
 	musl_cc -O2 -Wall -Werror "$TMPD/dl_soname_sig.c" -o "$TMPD/dl_soname_sig" -ldl
-	expect_line "DL_SONAME_SIG_RESTORER_OK" run_dyn "$TMPD/dl_soname_sig" "$TMPD/soname_sub/libdep.so" "$TMPD/soname_user/libuser.so"
+	run_case expect_line "DL_SONAME_SIG_RESTORER_OK" run_dyn "$TMPD/dl_soname_sig" "$TMPD/soname_sub/libdep.so" "$TMPD/soname_user/libuser.so"
 
 	cat > "$TMPD/atexit_dso.c" <<'EOF'
 #include <stdlib.h>
@@ -1587,7 +1615,7 @@ int main(int argc, char **argv) {
 }
 EOF
 	musl_cc -O2 -Wall -Werror "$TMPD/atexit_main.c" -o "$TMPD/atexit_main" -ldl
-	expect_line "ATEXIT_DLCLOSE_OK" run_dyn "$TMPD/atexit_main" "$TMPD/libatexit_dso.so"
+	run_case expect_line "ATEXIT_DLCLOSE_OK" run_dyn "$TMPD/atexit_main" "$TMPD/libatexit_dso.so"
 
 	cat > "$TMPD/cdefs_onexit_test.c" <<'EOF'
 #define _GNU_SOURCE
@@ -1623,7 +1651,7 @@ int main(void) {
 EOF
 	musl_cc -std=c11 -O2 -Wall -Werror "$TMPD/cdefs_onexit_test.c" -o "$TMPD/cdefs_onexit_test"
 	rc=0
-	run_dyn "$TMPD/cdefs_onexit_test" > "$TMPD/cdefs_onexit.out" || rc=$?
+	run_case run_dyn "$TMPD/cdefs_onexit_test" > "$TMPD/cdefs_onexit.out" || rc=$?
 	test "$rc" = 42
 	printf "CDEFS_SIGSETJMP_OK\nON_EXIT:second:42\nATEXIT_CB\nON_EXIT:first:42\n" > "$TMPD/cdefs_onexit.exp"
 	cmp "$TMPD/cdefs_onexit.out" "$TMPD/cdefs_onexit.exp"
@@ -1663,7 +1691,7 @@ int main(void) {
 }
 EOF
 	musl_cc -std=c11 -O2 -Wall -Werror "$TMPD/sys_ptrace_cache_test.c" -o "$TMPD/sys_ptrace_cache_test"
-	expect_line "SYS_PTRACE_CACHE_OK" run_dyn "$TMPD/sys_ptrace_cache_test"
+	run_case expect_line "SYS_PTRACE_CACHE_OK" run_dyn "$TMPD/sys_ptrace_cache_test"
 
 	cat > "$TMPD/m6_compat_reg_test.c" <<'EOF'
 #define _GNU_SOURCE
@@ -1898,13 +1926,13 @@ int main(int argc, char **argv) {
 EOF
 	musl_cc -std=c11 -O2 -fno-builtin -Wall -Werror "$TMPD/m6_compat_reg_test.c" -o "$TMPD/m6_compat_reg_test"
 	mkdir -p "$TMPD/m6_dir"
-	expect_line "M6_COMPAT_REG_OK" run_dyn "$TMPD/m6_compat_reg_test" "$TMPD/m6_dir"
+	run_case expect_line "M6_COMPAT_REG_OK" run_dyn "$TMPD/m6_compat_reg_test" "$TMPD/m6_dir"
 	musl_cc -static -std=c11 -O2 -fno-builtin -Wall -Werror "$TMPD/m6_compat_reg_test.c" -o "$TMPD/m6_compat_reg_test_stat"
-	expect_line "M6_COMPAT_REG_OK" "$TMPD/m6_compat_reg_test_stat" "$TMPD/m6_dir"
+	run_case expect_line "M6_COMPAT_REG_OK" "$TMPD/m6_compat_reg_test_stat" "$TMPD/m6_dir"
 	if [ -x "$PREFIX/bin/lovelibc-clang" ] && [ -n "$READELF_TOOL" ]; then
 		lovelibc_cc -O2 -fno-builtin -fuse-ld=lld -Wall -Werror "$TMPD/m6_compat_reg_test.c" -o "$TMPD/m6_compat_reg_lc"
 		"$READELF_TOOL" -l "$TMPD/m6_compat_reg_lc" | grep -q "ld-lovelibc-"
-		expect_line "M6_COMPAT_REG_OK" "$TMPD/m6_compat_reg_lc" "$TMPD/m6_dir"
+		run_case expect_line "M6_COMPAT_REG_OK" "$TMPD/m6_compat_reg_lc" "$TMPD/m6_dir"
 	fi
 
 	# ldso path_open() must skip mismatched-architecture ELFs in mixed LD_LIBRARY_PATH
@@ -1938,7 +1966,7 @@ int main(void) {
 }
 EOF
 	musl_cc -O2 -Wall -Werror "$TMPD/multi_host.c" -o "$TMPD/multi_host" -ldl
-	expect_line "MULTI_SKIP_OK" env LD_LIBRARY_PATH="$TMPD/bad_arch:$TMPD/good_arch" "$LIBC" "$TMPD/multi_host"
+	run_case expect_line "MULTI_SKIP_OK" env LD_LIBRARY_PATH="$TMPD/bad_arch:$TMPD/good_arch" "$LIBC" "$TMPD/multi_host"
 
 	cat > "$TMPD/empty_xopen_test.c" <<'EOF'
 #define _XOPEN_SOURCE
@@ -1947,7 +1975,7 @@ EOF
 int main(void) { return 0; }
 EOF
 	musl_cc -std=c11 -O2 -Wall -Werror "$TMPD/empty_xopen_test.c" -o "$TMPD/empty_xopen_test"
-	run_dyn "$TMPD/empty_xopen_test"
+	run_case run_dyn "$TMPD/empty_xopen_test"
 
 	cat > "$TMPD/review_reg_test.c" <<'EOF'
 #define _GNU_SOURCE
@@ -2296,11 +2324,11 @@ int main(void) {
 }
 EOF
 	musl_cc -std=c11 -O2 -Wall -Wextra -Werror "$TMPD/review_reg_test.c" -o "$TMPD/review_reg_test" -lpthread -ldl -lm
-	expect_line "REVIEW_REG_OK" run_dyn "$TMPD/review_reg_test"
+	run_case expect_line "REVIEW_REG_OK" run_dyn "$TMPD/review_reg_test"
 	musl_cc -static -DSTATIC_BUILD -std=c11 -O2 -Wall -Wextra -Werror "$TMPD/review_reg_test.c" -o "$TMPD/review_reg_test_stat" -lpthread -lm
-	expect_line "REVIEW_REG_OK" "$TMPD/review_reg_test_stat"
+	run_case expect_line "REVIEW_REG_OK" "$TMPD/review_reg_test_stat"
 
-	printf "verify-compat: PASS (%s: symbols + dyn/static smoke)\n" "$ARCH"
+	printf "verify-compat: PASS (%s: symbols + %s native dyn/static smoke, %d runs)\n" "$ARCH" "$WRAPPER" "$NATIVE_COUNT"
 else
 	# ------------------------------------------------------------------------
 	# Section 6: Cross / QEMU i386 64-bit time_t & Legacy 32-bit Stat ABI Suite
