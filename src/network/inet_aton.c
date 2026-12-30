@@ -3,6 +3,7 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <stdlib.h>
+#include <stdint.h>
 
 int __inet_aton(const char *s0, struct in_addr *dest)
 {
@@ -13,9 +14,10 @@ int __inet_aton(const char *s0, struct in_addr *dest)
 	int i;
 
 	for (i=0; i<4; i++) {
-		a[i] = strtoul(s, &z, 0);
-		if (z==s || (*z && *z != '.') || !isdigit(*s))
+		unsigned long long component = strtoull(s, &z, 0);
+		if (component > UINT32_MAX || z==s || (*z && *z != '.') || !isdigit(*s))
 			return 0;
+		a[i] = component;
 		if (!*z) break;
 		s=z+1;
 	}
