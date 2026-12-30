@@ -113,10 +113,14 @@ _Noreturn void __pthread_exit(void *result)
 	 * application signals being blocked above. */
 	__tl_lock();
 
-	/* If this is the only thread in the list, don't proceed with
-	 * termination of the thread, but restore the previous lock and
+	/* If this is the last application thread, internal daemon threads
+	 * must not keep the process alive. Restore the previous lock and
 	 * signal state to prepare for exit to call atexit handlers. */
-	if (self->next == self) {
+	pthread_t other = self->next;
+	if (!self->internal_daemon)
+		while (other != self && other->internal_daemon)
+			other = other->next;
+	if (other == self) {
 		__tl_unlock();
 		UNLOCK(self->killlock);
 		self->detach_state = state;
@@ -264,7 +268,7 @@ static void init_file_lock(FILE *f)
 	if (f && f->lock<0) f->lock = 0;
 }
 
-int __pthread_create(pthread_t *restrict res, const pthread_attr_t *restrict attrp, void *(*entry)(void *), void *restrict arg)
+static int create_thread(pthread_t *restrict res, const pthread_attr_t *restrict attrp, void *(*entry)(void *), void *restrict arg, int daemon)
 {
 	int ret, c11 = (attrp == __ATTRP_C11_THREAD);
 	size_t size, guard;
@@ -363,6 +367,7 @@ int __pthread_create(pthread_t *restrict res, const pthread_attr_t *restrict att
 	new->self = new->self_alias = new;
 	new->tsd = (void *)tsd;
 	new->locale = &libc.global_locale;
+	new->internal_daemon = daemon != 0;
 	if (attr._a_detach) {
 		new->detach_state = DT_DETACHED;
 	} else {
@@ -455,6 +460,19 @@ int __pthread_create(pthread_t *restrict res, const pthread_attr_t *restrict att
 fail:
 	__release_ptc();
 	return EAGAIN;
+}
+
+int __pthread_create(pthread_t *restrict res, const pthread_attr_t *restrict attrp,
+	void *(*entry)(void *), void *restrict arg)
+{
+	return create_thread(res, attrp, entry, arg, 0);
+}
+
+/* Internal lifetime-neutral thread; it still participates in libc locking. */
+int __pthread_create_daemon(pthread_t *res, const pthread_attr_t *attr,
+	void *(*entry)(void *), void *arg)
+{
+	return create_thread(res, attr, entry, arg, 1);
 }
 
 weak_alias(__pthread_exit, pthread_exit);

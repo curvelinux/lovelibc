@@ -19,3 +19,6 @@ for mode in static dynamic; do
 		timeout 90 "$prefix/lib/libc.so" "$tmp/$mode"
 	fi
 done
+"$cc" -O2 -fno-builtin -pthread -Wl,--eh-frame-hdr -static \
+	"$here/tests/minano-reclaim-namespace.c" -o "$tmp/namespace"
+timeout 90 "$tmp/namespace"

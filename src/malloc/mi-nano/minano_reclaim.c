@@ -5,6 +5,20 @@
  * protected by the owning heap's slice lock, even when reclamation is off.
  * Entries are merely free/dirty masks, never pointers into user storage. */
 hidden size_t __minano_reclaim_budget = MI_RECLAIM_DISABLED;
+hidden volatile int __minano_reclaim_event;
+hidden volatile int __minano_reclaim_waiting;
+hidden volatile int __minano_reclaim_config_lock;
+hidden volatile int __minano_reclaim_release_lock[1];
+
+/* Increment before waking, so a wake racing the wait cannot be lost.
+ * Only the optional worker waits on this futex. */
+hidden void __minano_reclaim_notify(void)
+{
+	a_inc(&__minano_reclaim_event);
+	if (__atomic_load_n(&__minano_reclaim_waiting, __ATOMIC_SEQ_CST) &&
+	    a_swap(&__minano_reclaim_waiting, 0))
+		__wake(&__minano_reclaim_event, 1, 1);
+}
 
 static void unlink_dirty(mi_heap_t *h, mi_segment_t *seg)
 {
@@ -36,11 +50,13 @@ hidden void __minano_reclaim_sync_locked(mi_heap_t *h, mi_segment_t *seg)
 		return;
 	unsigned empty = !seg->used_slices;
 	if (seg->reclaim_empty != empty) {
-		if (empty)
+		if (empty) {
 			h->reclaim_empty++;
+			if (mi_reclaim_enabled()) __minano_reclaim_notify();
+		}
 		else
 			h->reclaim_empty--;
-		seg->reclaim_empty = empty;
+		seg->reclaim_empty = (uint8_t)empty;
 	}
 	uint32_t old = seg->reclaim_mask;
 	uint32_t now = seg->free_slices & seg->dirty_slices;
@@ -54,6 +70,8 @@ hidden void __minano_reclaim_sync_locked(mi_heap_t *h, mi_segment_t *seg)
 	if (now && (!old || (now & ~old)))
 		append_dirty(h, seg);
 	seg->reclaim_mask = now;
+	if ((now & ~old) && mi_reclaim_enabled())
+		__minano_reclaim_notify();
 }
 
 hidden void __minano_reclaim_untrack_locked(mi_heap_t *h, mi_segment_t *seg)
@@ -105,4 +123,8 @@ hidden void __minano_reclaim_fork_child(void)
 	 * policy until it explicitly opts in again. No thread creation here. */
 	__atomic_store_n(&__minano_reclaim_budget, MI_RECLAIM_DISABLED, __ATOMIC_RELAXED);
 	__atomic_store_n(&__minano_reclaim_worker_state, 0, __ATOMIC_RELAXED);
+	__minano_reclaim_config_lock = 0;
+	__minano_reclaim_release_lock[0] = 0;
+	__minano_reclaim_event = 0;
+	__minano_reclaim_waiting = 0;
 }

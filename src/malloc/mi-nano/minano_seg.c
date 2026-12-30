@@ -145,8 +145,7 @@ static void heap_avail_update_locked(mi_heap_t *h, mi_segment_t *seg, int promot
 hidden void __minano_heap_avail_sync_locked(mi_heap_t *h, mi_segment_t *seg)
 {
 	heap_avail_update_locked(h, seg, 0);
-	if (mi_reclaim_enabled())
-		h->reclaim_activity++;
+	h->reclaim_activity++;
 	__minano_reclaim_sync_locked(h, seg);
 }
 
@@ -237,6 +236,9 @@ static int init_fresh_segment(mi_segment_t *seg, uintptr_t owner)
 	seg->abandoned_ops = 0;
 	seg->is_warm_empty = 0;
 	seg->avail_bin = 0;
+	seg->reclaim_tracked = seg->reclaim_empty = 0;
+	seg->reclaim_mask = 0;
+	seg->reclaim_next = seg->reclaim_prev = 0;
 	if (__minano_seg_bmap_set((uintptr_t)seg) != 0)
 		return -1;
 	seg_all_add(seg);
@@ -358,19 +360,36 @@ hidden void __minano_heap_remove_segment_locked(mi_heap_t *h, mi_segment_t *seg)
  * avoid repeated segment unmap/fault churn; detaches excess empty segments.
  * Caller must hold h->slice_lock (Rank 2).
  */
+/* Mark only while holding the segment lock, so the two warm counters
+ * are checked against the same process-wide budget. */
+static int reserve_warm(mi_segment_t *seg)
+{
+	if (seg->is_warm_empty || !seg->dirty_slices)
+		return 1;
+	mi_seg_lock();
+	int ok = heap_try_mark_warm_seg_locked(seg);
+	mi_seg_unlock();
+	return ok;
+}
+
+/* Caller holds the heap slice lock. Keep at most the normal two empty
+ * segments, and only keep dirty ones that fit the global warm budget. */
+hidden mi_segment_t *__minano_reclaim_pick_empty_locked(mi_heap_t *h)
+{
+	unsigned n = 0;
+	for (mi_segment_t *seg = h->avail_bins[MI_MAX_SPAN_SLICES]; seg; seg = seg->avail_next) {
+		if (seg->used_slices)
+			continue;
+		if (++n > MI_HEAP_WARM_EMPTY_SEGS || !reserve_warm(seg))
+			return seg;
+	}
+	return 0;
+}
+
 hidden mi_segment_t *__minano_detach_excess_empty_seg_locked(mi_heap_t *h, mi_segment_t *seg)
 {
-	if (seg->used_slices != 0)
-		return 0;
-	/* An opted-in worker handles surplus empty segments off the owner path. */
-	if (mi_reclaim_enabled() && h->reclaim_empty <= MI_RECLAIM_EMPTY_MAX)
-		return 0;
-	unsigned empty_total = 0;
-	for (mi_segment_t *cur = h->avail_bins[MI_MAX_SPAN_SLICES]; cur; cur = cur->avail_next) {
-		if (cur->used_slices == 0 && ++empty_total > MI_HEAP_WARM_EMPTY_SEGS)
-			break;
-	}
-	if (empty_total <= MI_HEAP_WARM_EMPTY_SEGS && heap_try_mark_warm_seg_locked(seg)) {
+	if (!seg->used_slices && h->reclaim_empty <= MI_HEAP_WARM_EMPTY_SEGS &&
+	    reserve_warm(seg)) {
 		heap_avail_update_locked(h, seg, 1);
 		h->cur_seg = seg;
 		if (seg != h->seg_head) {
@@ -388,6 +407,18 @@ hidden mi_segment_t *__minano_detach_excess_empty_seg_locked(mi_heap_t *h, mi_se
 		}
 		return 0;
 	}
+	/* A queued empty segment is either accounted for or destined for
+	 * retirement. Never let unbudgeted warm mappings accumulate without
+	 * bound. Stock also services previously deferred surplus. */
+	if (mi_reclaim_enabled() && h->reclaim_empty <= MI_RECLAIM_EMPTY_MAX)
+		return 0;
+	if (seg->used_slices) {
+		if (h->reclaim_empty <= MI_HEAP_WARM_EMPTY_SEGS)
+			return 0;
+		seg = __minano_reclaim_pick_empty_locked(h);
+	}
+	if (!seg)
+		return 0;
 	__minano_heap_unmark_warm_seg_locked(seg);
 	mi_seg_lock();
 	__minano_heap_remove_segment_locked(h, seg);
@@ -395,28 +426,27 @@ hidden mi_segment_t *__minano_detach_excess_empty_seg_locked(mi_heap_t *h, mi_se
 	return seg;
 }
 
-/* The worker already holds h->slice_lock. Keep removal and unmap inside
- * the segment lock so a fork cannot inherit a detached mapping. Restore
- * the directory and queue if the advisory release cannot be performed. */
-hidden int __minano_reclaim_empty_locked(mi_heap_t *h, mi_segment_t *seg)
+/* Only remove clean segments; the worker purges at most one free slice
+ * per pass. Hand clean detached mappings to the existing release/cache
+ * path after dropping every allocator lock. */
+hidden int __minano_reclaim_empty_locked(mi_heap_t *h, mi_segment_t *seg,
+	mi_segment_t **release)
 {
 	if (seg->used_slices)
 		return 0;
-	mi_seg_lock();
-	__minano_heap_unmark_warm_seg_locked(seg);
-	__minano_heap_remove_segment_locked(h, seg);
-	mi_seg_bmap_clear((uintptr_t)seg);
-	__minano_seg_all_remove(seg);
-	int ok = __syscall(SYS_munmap, seg, MI_SEG_SIZE) == 0;
-	if (!ok) {
-		/* The radix leaf is retained even after clearing a bit. */
-		if (__minano_seg_bmap_set((uintptr_t)seg) != 0)
-			a_crash();
-		seg_all_add(seg);
-		__minano_heap_add_segment_locked(h, seg);
+	uint32_t mask = seg->dirty_slices & seg->free_slices;
+	if (mask) {
+		__minano_seg_purge_slices(seg, mask & (0U - mask), 0);
+		return seg->dirty_slices != mask;
 	}
+	__minano_heap_unmark_warm_seg_locked(seg);
+	mi_seg_lock();
+	__minano_heap_remove_segment_locked(h, seg);
+	__atomic_store_n(&seg->owner_heap, MI_OWNER_FREE, __ATOMIC_RELEASE);
 	mi_seg_unlock();
-	return ok;
+	seg->next = *release;
+	*release = seg;
+	return 1;
 }
 
 static void cache_free_seg_locked(mi_segment_t *seg)
@@ -429,6 +459,8 @@ static void cache_free_seg_locked(mi_segment_t *seg)
 	seg->prev = 0;
 	__minano_free_segs = seg;
 	__minano_free_seg_cnt++;
+	if (seg->dirty_slices && mi_reclaim_enabled())
+		__minano_reclaim_notify();
 }
 
 hidden void __minano_release_empty_segment(mi_segment_t *seg, int keep_warm)

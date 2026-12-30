@@ -3,37 +3,42 @@
 #include <time.h>
 #include "minano_internal.h"
 
-/* Start only from explicit mallopt(), outside the allocator lock hierarchy.
- * A worker is kept dormant if reclamation is subsequently disabled. */
-extern hidden int __minano_reclaim_worker_state; /* 0 absent, 1 starting, 2 running */
+extern hidden int __minano_reclaim_worker_state; /* 0 absent, 2 running */
 
 static int try_lock(volatile int *lock)
 {
-	/* The worker only exists in a multi-threaded process. Match __lock's
-	 * uncontended acquisition, leaving contended heaps to their owners. */
 	return a_cas(lock, 0, INT_MIN + 1) == 0;
 }
 
-static int reclaim_global_step(void)
+/* Unlike ordinary libc locks, this lock is taken before the first internal
+ * thread exists. Always acquire it, including in single-threaded mode. */
+static void config_lock(void)
 {
-	int work = 0;
-	if (!try_lock(__minano_seg_lock))
-		return 0;
+	while (a_cas(&__minano_reclaim_config_lock, 0, 1))
+		__futexwait(&__minano_reclaim_config_lock, 1, 1);
+}
+
+static void config_unlock(void)
+{
+	a_store(&__minano_reclaim_config_lock, 0);
+	__wake(&__minano_reclaim_config_lock, 1, 1);
+}
+
+/* +1 progress, -1 retry, 0 idle. Caller holds seg_lock. */
+static int reclaim_global_step_locked(void)
+{
 	for (mi_segment_t *seg = __minano_free_segs; seg; seg = seg->next) {
 		uint32_t mask = seg->dirty_slices;
 		if (!mask)
 			continue;
 		__minano_seg_purge_slices(seg, mask & (0U - mask), 0);
-		if (seg->dirty_slices != mask) {
-			if (!seg->dirty_slices &&
-			    __atomic_load_n(&__minano_warm_seg_cnt, __ATOMIC_RELAXED))
-				__atomic_sub_fetch(&__minano_warm_seg_cnt, 1, __ATOMIC_RELAXED);
-			work = 1;
-		}
-		break;
+		if (seg->dirty_slices == mask)
+			return -1;
+		if (!seg->dirty_slices)
+			__atomic_sub_fetch(&__minano_warm_seg_cnt, 1, __ATOMIC_RELAXED);
+		return 1;
 	}
-	mi_seg_unlock();
-	return work;
+	return 0;
 }
 
 /* Positive budgets favor quiet heaps. Observe slice transitions rather than
@@ -51,85 +56,133 @@ static int heap_ready(mi_heap_t *h, size_t high, uint64_t now)
 	return now - h->reclaim_quiet_since >= MI_RECLAIM_QUIET_NS;
 }
 
-static int reclaim_round(size_t high)
+static int reclaim_round(size_t high, mi_segment_t **release)
 {
 	uint64_t now = 0;
-	if (high) {
+	if (high && high != MI_RECLAIM_DISABLED) {
 		struct timespec ts;
-		if (clock_gettime(CLOCK_MONOTONIC, &ts))
-			return 0;
+		if (__clock_gettime(CLOCK_MONOTONIC, &ts))
+			return -1;
 		now = (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
 	}
-	int work = 0;
+	int work = 0, pending = 0;
 	if (try_lock(__minano_heaps_lock)) {
 		for (mi_heap_t *h = __minano_active_heaps; h; h = h->next_heap) {
-			if (!try_lock(h->slice_lock))
-				continue;
-			if (!heap_ready(h, high, now)) {
-				mi_slice_unlock(h);
+			if (!try_lock(h->slice_lock)) {
+				pending = 1;
 				continue;
 			}
-			/* The first two empty segments remain reusable. Retire excess
-			 * empty mappings even when their payload is already clean. */
-			mi_segment_t *seg = h->avail_bins[MI_MAX_SPAN_SLICES];
-			for (unsigned n = 0; seg && n < MI_HEAP_WARM_EMPTY_SEGS; n++)
-				seg = seg->avail_next;
-			if (seg)
-				work |= __minano_reclaim_empty_locked(h, seg);
-			else
-				work |= __minano_reclaim_heap_step_locked(h, high);
+			/* Always retire surplus/unbudgeted empty mappings, including
+			 * those deferred before switching back to stock. */
+			mi_segment_t *seg = __minano_reclaim_pick_empty_locked(h);
+			if (seg) {
+				pending = 1;
+				work |= __minano_reclaim_empty_locked(h, seg, release);
+			} else if (high != MI_RECLAIM_DISABLED &&
+			    (h->reclaim_dirty > high ||
+			    (h->reclaim_draining && h->reclaim_dirty > high / 2))) {
+				pending = 1;
+				if (heap_ready(h, high, now))
+					work |= __minano_reclaim_heap_step_locked(h, high);
+			} else {
+				h->reclaim_draining = 0;
+			}
 			mi_slice_unlock(h);
 		}
 		mi_heaps_unlock();
+	} else pending = 1;
+	if (high != MI_RECLAIM_DISABLED) {
+		if (try_lock(__minano_seg_lock)) {
+			int r = __minano_reclaim_abandoned_step_locked();
+			work |= r > 0;
+			pending |= r < 0;
+			if (!high) {
+				r = reclaim_global_step_locked();
+				work |= r > 0;
+				pending |= r < 0;
+			}
+			mi_seg_unlock();
+		} else pending = 1;
 	}
-	if (!high)
-		work |= reclaim_global_step();
-	return work;
+	return work ? 1 : pending ? -1 : 0;
 }
 
 static void *reclaim_worker(void *arg)
 {
 	(void)arg;
-	pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, 0);
+	__pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, 0);
 	for (;;) {
+		int event = __atomic_load_n(&__minano_reclaim_event, __ATOMIC_SEQ_CST);
+		mi_segment_t *release = 0;
+		config_lock();
+		/* Fork waits for detached worker mappings to be cached/released.
+		 * No allocation path takes this gate. */
+		LOCK(__minano_reclaim_release_lock);
 		size_t high = __atomic_load_n(&__minano_reclaim_budget, __ATOMIC_ACQUIRE);
-		int work = high != MI_RECLAIM_DISABLED && reclaim_round(high);
-		/* Limit worker duty cycle; failed advice retries after the idle delay. */
-		struct timespec delay = { .tv_sec = 0, .tv_nsec = work ? 1000000L : 100000000L };
-		nanosleep(&delay, 0);
+		int work = reclaim_round(high, &release);
+		config_unlock();
+		while (release) {
+			mi_segment_t *next = release->next;
+			release->next = 0;
+			/* __munmap in this path observes vmlock and no allocator
+			 * lock is held. Clean segments may be cached for reuse. */
+			__minano_release_empty_segment(release, 0);
+			release = next;
+		}
+		UNLOCK(__minano_reclaim_release_lock);
+		if (work) {
+			struct timespec delay = { .tv_nsec = work > 0 ? 1000000L : 50000000L };
+			__clock_nanosleep(CLOCK_MONOTONIC, 0, &delay, 0);
+			continue;
+		}
+		/* Nothing to do: no periodic timer wakeups. Publish waiter
+		 * state before checking the event to close the sleep race. */
+		__atomic_store_n(&__minano_reclaim_waiting, 1, __ATOMIC_SEQ_CST);
+		if (__atomic_load_n(&__minano_reclaim_event, __ATOMIC_SEQ_CST) == event)
+			__futexwait(&__minano_reclaim_event, event, 1);
+		__atomic_store_n(&__minano_reclaim_waiting, 0, __ATOMIC_SEQ_CST);
 	}
 	return 0;
 }
 
 hidden int __minano_reclaim_set_budget(size_t high)
 {
-	if (high != MI_RECLAIM_DISABLED) {
-		int state = __atomic_load_n(&__minano_reclaim_worker_state, __ATOMIC_ACQUIRE);
-		if (state != 2) {
-			int expected = 0;
-			if (!__atomic_compare_exchange_n(&__minano_reclaim_worker_state, &expected, 1,
-					0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-				return 0;
-			pthread_t thread;
-			pthread_attr_t attr;
-			sigset_t old;
-			int saved_errno = errno;
-			int err = pthread_attr_init(&attr);
-			if (!err) {
-				err = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-				if (!err) {
-					__block_app_sigs(&old);
-					err = __pthread_create(&thread, &attr, reclaim_worker, 0);
-					__restore_sigs(&old);
-				}
-				pthread_attr_destroy(&attr);
-			}
+	int saved_errno = errno;
+	sigset_t old;
+	__block_app_sigs(&old);
+	config_lock();
+	int state = __minano_reclaim_worker_state;
+	if (high != MI_RECLAIM_DISABLED && state != 2) {
+		pthread_t thread;
+		pthread_attr_t attr = { 0 };
+		attr._a_stacksize = 32768;
+		attr._a_guardsize = PAGE_SIZE;
+		attr._a_detach = PTHREAD_CREATE_DETACHED;
+		int err = __pthread_create_daemon(&thread, &attr, reclaim_worker, 0);
+		if (err) {
+			config_unlock();
+			__restore_sigs(&old);
 			errno = saved_errno;
-			__atomic_store_n(&__minano_reclaim_worker_state, err ? 0 : 2, __ATOMIC_RELEASE);
-			if (err)
-				return 0;
+			return 0;
 		}
+		__minano_reclaim_worker_state = 2;
 	}
-	__atomic_store_n(&__minano_reclaim_budget, high, __ATOMIC_RELEASE);
+	/* Reset hysteresis/quiet history for a genuine policy transition. */
+	if (high != __atomic_load_n(&__minano_reclaim_budget, __ATOMIC_RELAXED)) {
+		mi_heaps_lock();
+		for (mi_heap_t *h = __minano_active_heaps; h; h = h->next_heap) {
+			mi_slice_lock(h);
+			h->reclaim_draining = 0;
+			h->reclaim_seen = h->reclaim_activity;
+			h->reclaim_quiet_since = 0;
+			mi_slice_unlock(h);
+		}
+		__atomic_store_n(&__minano_reclaim_budget, high, __ATOMIC_RELEASE);
+		mi_heaps_unlock();
+	}
+	__minano_reclaim_notify();
+	config_unlock();
+	__restore_sigs(&old);
+	errno = saved_errno;
 	return 1;
 }
