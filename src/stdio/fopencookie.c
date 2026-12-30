@@ -61,6 +61,7 @@ static size_t cookiewrite(FILE *f, const unsigned char *buf, size_t len)
 		f->wpos = f->wbase;
 		if (cookiewrite(f, f->wpos, len2) < len2) return 0;
 	}
+	if (!len) return 0;
 	ret = fc->iofuncs.write(fc->cookie, (const char *) buf, len);
 	if (ret < 0) {
 		f->wpos = f->wbase = f->wend = 0;
