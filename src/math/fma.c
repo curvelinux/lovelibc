@@ -51,11 +51,7 @@ double fma(double x, double y, double z)
 
 	if (nx.e >= ZEROINFNAN || ny.e >= ZEROINFNAN)
 		return x*y + z;
-	if (nz.e >= ZEROINFNAN) {
-		if (nz.e > ZEROINFNAN) /* z==0 */
-			return x*y;
-		return z;
-	}
+	if (nz.e == ZEROINFNAN) return z;
 
 	/* mul: r = x*y */
 	uint64_t rhi, rlo, zhi, zlo;
@@ -64,7 +60,13 @@ double fma(double x, double y, double z)
 
 	/* align exponents */
 	int e = nx.e + ny.e;
-	int d = nz.e - e;
+	int d;
+	int sign = nx.sign^ny.sign;
+	int nonzero = 1;
+	/* Keep a finite product with a zero addend on the integer path.
+	 * On targets with excess precision, x*y can otherwise round twice. */
+	if (nz.e > ZEROINFNAN) goto round;
+	d = nz.e - e;
 	/* shift bits z<<=kz, r>>=kr, so kz+kr == d, set e = e+kr (== ez-kz) */
 	if (d > 0) {
 		if (d < 64) {
@@ -97,9 +99,7 @@ double fma(double x, double y, double z)
 	}
 
 	/* add */
-	int sign = nx.sign^ny.sign;
 	int samesign = !(sign^nz.sign);
-	int nonzero = 1;
 	if (samesign) {
 		/* r += z */
 		rlo += zlo;
@@ -117,6 +117,7 @@ double fma(double x, double y, double z)
 		nonzero = !!rhi;
 	}
 
+round:
 	/* set rhi to top 63bit of the result (last bit is sticky) */
 	if (nonzero) {
 		e += 64;
