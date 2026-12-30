@@ -50,6 +50,27 @@ hidden void __minano_release_empty_segment(mi_segment_t *seg, int keep_warm);
 hidden mi_segment_t *__minano_acquire_seg_slices_locked(mi_heap_t *h, unsigned k,
 	int adopt_bin, int *out_s, mi_page_t **adopted_page_out);
 
+/* --- Adaptive reclamation (minano_reclaim.c) --- */
+extern hidden size_t __minano_reclaim_budget; /* high watermark in slices */
+hidden void __minano_reclaim_sync_locked(mi_heap_t *h, mi_segment_t *seg);
+hidden void __minano_reclaim_untrack_locked(mi_heap_t *h, mi_segment_t *seg);
+hidden int __minano_reclaim_heap_step_locked(mi_heap_t *h, size_t high);
+hidden int __minano_reclaim_set_budget(size_t high);
+hidden void __minano_reclaim_fork_child(void);
+hidden mi_segment_t *__minano_reclaim_pick_empty_locked(mi_heap_t *h);
+hidden int __minano_reclaim_empty_locked(mi_heap_t *h, mi_segment_t *seg,
+	mi_segment_t **release);
+hidden int __minano_reclaim_abandoned_step_locked(void);
+hidden void __minano_reclaim_notify(void);
+extern hidden volatile int __minano_reclaim_event;
+extern hidden volatile int __minano_reclaim_waiting;
+extern hidden volatile int __minano_reclaim_config_lock;
+extern hidden volatile int __minano_reclaim_release_lock[1];
+static inline int mi_reclaim_enabled(void)
+{
+	return __atomic_load_n(&__minano_reclaim_budget, __ATOMIC_RELAXED) != MI_RECLAIM_DISABLED;
+}
+
 /* --- Bin pages, large spans & cross-thread reclamation (minano_page.c) --- */
 hidden uint32_t __minano_page_collect_xthread(mi_page_t *page);
 hidden int __minano_page_drain_and_can_release(mi_page_t *page);

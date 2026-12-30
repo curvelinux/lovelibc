@@ -226,6 +226,7 @@ static __attribute__((__noinline__)) void *malloc_bin_slow(
 		if (MI_UNLIKELY(!h))
 			return __minano_alloc_huge(req_n, MI_ALIGN_UNIT, zero_req);
 	}
+	h->drain_frees = 0;
 	check_heap_pending_trim(h);
 
 	if (MI_UNLIKELY(__atomic_load_n(&__minano_slow_flags, __ATOMIC_RELAXED) != 0)) {
@@ -452,6 +453,11 @@ hidden __attribute__((__noinline__)) void __minano_flush_mag_entries(
 static __attribute__((__noinline__)) void free_local_slow(
 	mi_heap_t *h, mi_segment_t *seg, mi_page_t *page, void *p, uint32_t idx)
 {
+	int reclaim = mi_reclaim_enabled();
+	if (reclaim && h->drain_frees < MI_RECLAIM_DRAIN_FREES)
+		h->drain_frees++;
+	else if (!reclaim)
+		h->drain_frees = 0;
 	int pb = __atomic_load_n(&__minano_perturb, __ATOMIC_RELAXED);
 	if (pb)
 		memset(p, (unsigned char)pb, page->stride);

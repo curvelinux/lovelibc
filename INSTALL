@@ -180,6 +180,57 @@ By default, lovelibc builds with the mi-nano allocator
 out-of-band metadata, interior-pointer and cross-thread double-free
 trapping, and a 32 MiB process-wide cap on cached empty segments.
 
+Optional mi-nano reclamation profiles
+----------------------------------------
+
+The stock policy is the default. Programs can opt in at startup, or change
+the policy at runtime, using <malloc.h>:
+
+    mallopt(M_MINANO_RECLAIM_PROFILE, MI_NANO_RECLAIM_BALANCED);
+    mallopt(M_MINANO_RECLAIM_PROFILE, MI_NANO_RECLAIM_AGGRESSIVE);
+    mallopt(M_MINANO_RECLAIM_PROFILE, MI_NANO_RECLAIM_STOCK);
+
+Check the return value: 1 means accepted, 0 means invalid or the worker
+could not be started. Concurrent profile changes are serialized. These options
+are mi-nano-specific; other allocators do not implement them.
+
+Balanced uses a per-heap high watermark of 16 MiB of free dirty slices
+and a low watermark of 8 MiB. It prefers older eligible segments and
+stops reclaiming at the low watermark, allowing recent memory to be
+reused. Positive budgets wait for at least 50 ms of observed slice
+quiescence before reclaiming; an additional 128 MiB of dirty retention
+above the high watermark bypasses that delay. Aggressive skips the delay,
+sets both watermarks to zero and also reclaims dirty
+global cached slices. Both opt-in modes also reclaim dirty slices from
+abandoned segments. Stock disables automatic reclamation. To override
+the watermark, use mallopt(M_MINANO_RECLAIM_BUDGET, bytes): nonnegative
+values are rounded down to a 64 KiB slice, and -1 selects stock.
+This is a retained-payload budget per heap, not a process RSS cap or
+a kernel memory-pressure signal.
+
+The opt-in modes start one detached internal maintenance thread, with a
+32 KiB stack and application signals blocked. It does not prevent process
+exit when the last application thread terminates. It discards at most one 64 KiB slice or one surplus
+empty mapping per active heap per pass, leaving in-use slices, owner
+magazines and sole warm bin pages alone. It can continue after the
+owner stops allocating. Surplus empty segments are deferred, with a
+64-segment per-heap fallback to the normal release path if the worker
+falls behind. Retained dirty empty segments count against the existing
+process-wide warm budget. Switching to stock drains deferred surplus
+empty mappings, then the worker waits without periodic polling. This
+does not restore single-threaded libc optimizations or synchronously
+purge other retained memory. malloc_trim(0) remains an explicit
+immediate trim. A fork() child restores the stock empty-segment limit
+and profile; no worker is started by the fork handler.
+
+Reclamation is best effort. Large direct mappings, explicit trimming,
+lock waits, remote free collection and kernel scheduling can still
+cause latency; the worker can contend for heap locks. Dirty retained
+memory, metadata and live or magazine-held allocations can exceed the
+configured budget. Discarding resident pages increases next-touch faults.
+No real-time latency bound, RSS deadline, or system pressure detection
+is promised. Choose a profile based on the application's workload.
+
 To build with musl's mallocng or legacy oldmalloc instead, pass
 --with-malloc=mallocng or --with-malloc=oldmalloc to configure:
 

@@ -397,7 +397,8 @@ hidden void __minano_return_slot_to_page(mi_heap_t *h, mi_segment_t *seg, mi_pag
 
 	uint32_t rem_used = __atomic_load_n(&page->used, __ATOMIC_RELAXED) - 1U;
 	__atomic_store_n(&page->used, rem_used, __ATOMIC_RELAXED);
-	if (page == h->pages[page->bin])
+	if (page == h->pages[page->bin] &&
+	    (!page->next || h->drain_frees < MI_RECLAIM_DRAIN_FREES || !mi_reclaim_enabled()))
 		return;
 
 	if (rem_used > 0 && __atomic_load_n(&page->xfree_summary, __ATOMIC_RELAXED) != 0)

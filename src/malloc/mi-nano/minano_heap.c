@@ -7,6 +7,7 @@ hidden mi_heap_t *__minano_active_heaps;
 static mi_heap_t *g_main_heap_ptr;
 static int g_main_heap_active;
 static mi_heap_t *g_free_heaps;
+static mi_segment_t *reclaim_abandoned_cursor;
 
 static void heap_init_struct(mi_heap_t *h, uintptr_t salt)
 {
@@ -80,6 +81,8 @@ hidden __attribute__((__noinline__)) mi_heap_t *__minano_get_or_init_heap(void)
 
 static void unlink_abandoned_seg_locked(mi_segment_t *seg)
 {
+	if (reclaim_abandoned_cursor == seg)
+		reclaim_abandoned_cursor = seg->next;
 	if (seg->prev)
 		seg->prev->next = seg->next;
 	else
@@ -87,6 +90,26 @@ static void unlink_abandoned_seg_locked(mi_segment_t *seg)
 	if (seg->next)
 		seg->next->prev = seg->prev;
 	seg->prev = seg->next = 0;
+}
+
+/* A single already-free dirty slice per pass. Never drain live pages here,
+ * or adopt an abandoned segment into the maintenance thread's heap. */
+hidden int __minano_reclaim_abandoned_step_locked(void)
+{
+	mi_segment_t *start = reclaim_abandoned_cursor;
+	if (!start) start = __minano_abandoned_segs;
+	if (!start) return 0;
+	mi_segment_t *seg = start;
+	do {
+		reclaim_abandoned_cursor = seg->next ? seg->next : __minano_abandoned_segs;
+		uint32_t mask = seg->free_slices & seg->dirty_slices;
+		if (mask) {
+			__minano_seg_purge_slices(seg, mask & (0U - mask), 0);
+			return (seg->dirty_slices & mask) != mask ? 1 : -1;
+		}
+		seg = reclaim_abandoned_cursor;
+	} while (seg != start);
+	return 0;
 }
 
 /* Caller must hold __minano_seg_lock (Rank 3) */
@@ -230,6 +253,8 @@ static void push_abandoned_seg_locked(mi_segment_t *seg)
 	if (__minano_abandoned_segs)
 		__minano_abandoned_segs->prev = seg;
 	__minano_abandoned_segs = seg;
+	if (mi_reclaim_enabled())
+		__minano_reclaim_notify();
 }
 
 static void recycle_heap_struct_locked(mi_heap_t *h)
@@ -300,6 +325,7 @@ hidden void __malloc_thread_cleanup(void)
 	h->seg_count = 0;
 	while (seg) {
 		mi_segment_t *next_seg = seg->next;
+		__minano_reclaim_untrack_locked(h, seg);
 		seg->prev = seg->next = 0;
 		seg->avail_prev = seg->avail_next = 0;
 		seg->avail_bin = 0;
@@ -552,6 +578,9 @@ static void atfork_reset_locks_and_inflight(void)
 static size_t atfork_rebuild_caller_heap(mi_heap_t *self_h)
 {
 	size_t kept_warm = 0;
+	self_h->reclaim_draining = 0;
+	self_h->reclaim_quiet_since = 0;
+	self_h->drain_frees = 0;
 	self_h->prev_heap = 0;
 	self_h->next_heap = 0;
 	__minano_active_heaps = self_h;
@@ -559,6 +588,7 @@ static size_t atfork_rebuild_caller_heap(mi_heap_t *self_h)
 	for (mi_segment_t *s = self_h->seg_head; s; s = s->next) {
 		s->avail_prev = s->avail_next = 0;
 		s->avail_bin = 0;
+		s->is_warm_empty = 0;
 		for (unsigned sl = 1; sl < MI_SLICES_PER_SEG; ) {
 			if (s->free_slices & (1U << sl)) {
 				sl++;
@@ -589,9 +619,17 @@ static size_t atfork_rebuild_caller_heap(mi_heap_t *self_h)
 			sl += k;
 		}
 		__minano_heap_avail_sync_locked(self_h, s);
-		if (s->is_warm_empty)
-			kept_warm++;
 	}
+	/* The worker does not survive fork. Reestablish the stock empty limit
+	 * before returning to the application, even if its owner stays idle. */
+	mi_segment_t *extra;
+	while ((extra = __minano_reclaim_pick_empty_locked(self_h))) {
+		__minano_heap_unmark_warm_seg_locked(extra);
+		__minano_heap_remove_segment_locked(self_h, extra);
+		__minano_release_empty_segment(extra, 0);
+	}
+	for (mi_segment_t *s = self_h->seg_head; s; s = s->next)
+		if (s->is_warm_empty) kept_warm++;
 	return kept_warm;
 }
 
@@ -602,6 +640,7 @@ static void atfork_abandon_vanished_heap(mi_heap_t *cur, mi_segment_t **empty_se
 	cur->seg_count = 0;
 	while (seg) {
 		mi_segment_t *next_seg = seg->next;
+		__minano_reclaim_untrack_locked(cur, seg);
 		seg->is_warm_empty = 0;
 		seg->avail_prev = seg->avail_next = 0;
 		seg->avail_bin = 0;
@@ -643,6 +682,7 @@ static void atfork_abandon_vanished_heap(mi_heap_t *cur, mi_segment_t **empty_se
 void __malloc_atfork(int who)
 {
 	if (who < 0) {
+		LOCK(__minano_reclaim_release_lock);
 		mi_heaps_lock();
 		for (mi_heap_t *h = __minano_active_heaps; h; h = h->next_heap)
 			mi_slice_lock(h);
@@ -656,10 +696,12 @@ void __malloc_atfork(int who)
 		for (mi_heap_t *h = __minano_active_heaps; h; h = h->next_heap)
 			mi_slice_unlock(h);
 		mi_heaps_unlock();
+		UNLOCK(__minano_reclaim_release_lock);
 		return;
 	}
 
 	atfork_reset_locks_and_inflight();
+	__minano_reclaim_fork_child();
 
 	struct pthread *self = __pthread_self();
 	mi_heap_t *self_h = self ? (mi_heap_t *)self->malloc_tls : 0;
@@ -674,6 +716,8 @@ void __malloc_atfork(int who)
 	__minano_active_heaps = 0;
 
 	size_t kept_warm = 0;
+	__atomic_store_n(&__minano_heap_warm_segs, 0, __ATOMIC_RELAXED);
+	reclaim_abandoned_cursor = 0;
 	while (cur) {
 		mi_heap_t *next_h = cur->next_heap;
 		__atomic_store_n(&cur->delayed_xfree, 0, __ATOMIC_RELAXED);

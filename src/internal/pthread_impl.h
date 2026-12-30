@@ -46,6 +46,7 @@ struct pthread {
 	volatile unsigned char canceldisable, cancelasync;
 	unsigned char tsd_used:1;
 	unsigned char dlerror_flag:1;
+	unsigned char internal_daemon:1;
 	unsigned char *map_base;
 	size_t map_size;
 	void *stack;

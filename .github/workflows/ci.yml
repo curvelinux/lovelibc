@@ -102,6 +102,10 @@ jobs:
             sh "$GITHUB_WORKSPACE/tools/install-compat-links.sh"
           sh "$GITHUB_WORKSPACE/tools/verify-compat.sh" "$STAGE_DIR"
 
+      - name: Verify native mi-nano reclamation profiles
+        if: matrix.arch == 'x86_64'
+        run: sh "$GITHUB_WORKSPACE/tools/verify-minano-reclaim.sh" "${{ runner.temp }}/stage-x86_64"
+
       - name: Run QEMU runtime smoke test (when available)
         run: |
           set -eu
@@ -215,3 +219,6 @@ jobs:
           DESTDIR="$STAGE_DIR" LIBDIR=/lib ARCH=x86_64 \
             sh "$GITHUB_WORKSPACE/tools/install-compat-links.sh"
           sh "$GITHUB_WORKSPACE/tools/verify-compat.sh" "$STAGE_DIR"
+
+      - name: Verify native mi-nano reclamation profiles (GCC)
+        run: sh "$GITHUB_WORKSPACE/tools/verify-minano-reclaim.sh" "${{ runner.temp }}/stage-x86_64-gcc"
