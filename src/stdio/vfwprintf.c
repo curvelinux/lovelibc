@@ -86,8 +86,7 @@ static int parse_w_mod(wchar_t **sp)
 
 static const char sizeprefix['y'-'a'] = {
 ['a'-'a']='L', ['e'-'a']='L', ['f'-'a']='L', ['g'-'a']='L',
-['b'-'a']='j', ['d'-'a']='j', ['i'-'a']='j', ['o'-'a']='j', ['u'-'a']='j', ['x'-'a']='j',
-['p'-'a']='j'
+['b'-'a']='j', ['d'-'a']='j', ['i'-'a']='j', ['o'-'a']='j', ['u'-'a']='j', ['x'-'a']='j'
 };
 
 /*
@@ -489,22 +488,27 @@ static int wprintf_core(FILE *f, const wchar_t *fmt, va_list *ap, union arg *nl_
 		}
 
 		if (xp && p<0) goto overflow;
-		snprintf(charfmt, sizeof charfmt, "%%%s%s%s%s%s*.*%c%c",
+		char prefix[2] = { sizeprefix[(t|32)-'a'], 0 };
+		snprintf(charfmt, sizeof charfmt, "%%%s%s%s%s%s*.*%s%c",
 			"#"+!(fl & ALT_FORM),
 			"+"+!(fl & MARK_POS),
 			"-"+!(fl & LEFT_ADJ),
 			" "+!(fl & PAD_POS),
 			"0"+!(fl & ZERO_PAD),
-			sizeprefix[(t|32)-'a'], t);
+			prefix, t);
 
 		switch (t|32) {
 		case 'a': case 'e': case 'f': case 'g':
 			l = fprintf(f, charfmt, w, p, arg.f);
 			break;
-		case 'b': case 'd': case 'i': case 'o': case 'u': case 'x': case 'p':
+		case 'p':
+			l = fprintf(f, charfmt, w, p, (void *)(uintptr_t)arg.i);
+			break;
+		case 'b': case 'd': case 'i': case 'o': case 'u': case 'x':
 			l = fprintf(f, charfmt, w, p, arg.i);
 			break;
 		}
+		if (l < 0) return -1;
 	}
 
 	if (f) return cnt;
