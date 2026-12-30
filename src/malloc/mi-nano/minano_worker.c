@@ -124,8 +124,8 @@ static void *reclaim_worker(void *arg)
 		while (release) {
 			mi_segment_t *next = release->next;
 			release->next = 0;
-			/* __munmap in this path observes vmlock and no allocator
-			 * lock is held. Clean segments may be cached for reuse. */
+			/* Both dirty-slice purge and __munmap run outside the
+			 * allocator locks. Clean segments may be cached for reuse. */
 			__minano_release_empty_segment(release, 0);
 			release = next;
 		}

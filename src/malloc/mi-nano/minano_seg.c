@@ -426,19 +426,15 @@ hidden mi_segment_t *__minano_detach_excess_empty_seg_locked(mi_heap_t *h, mi_se
 	return seg;
 }
 
-/* Only remove clean segments; the worker purges at most one free slice
- * per pass. Hand clean detached mappings to the existing release/cache
- * path after dropping every allocator lock. */
+/* Detach an entirely empty segment without issuing any VM syscall.
+ * Purging, caching and unmapping are done by the worker after it has
+ * dropped every allocator lock. This avoids a slice-lock round trip
+ * for each dirty slice in a surplus empty segment. */
 hidden int __minano_reclaim_empty_locked(mi_heap_t *h, mi_segment_t *seg,
 	mi_segment_t **release)
 {
 	if (seg->used_slices)
 		return 0;
-	uint32_t mask = seg->dirty_slices & seg->free_slices;
-	if (mask) {
-		__minano_seg_purge_slices(seg, mask & (0U - mask), 0);
-		return seg->dirty_slices != mask;
-	}
 	__minano_heap_unmark_warm_seg_locked(seg);
 	mi_seg_lock();
 	__minano_heap_remove_segment_locked(h, seg);
